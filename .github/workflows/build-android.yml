@@ -15,6 +15,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # El repo usa formato de objetos SHA-256 y checkout no puede
+          # descargar por SHA; por nombre de rama sí funciona.
+          ref: main
 
       - name: Instalar Rust
         uses: dtolnay/rust-toolchain@stable
@@ -40,6 +44,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # El repo usa formato de objetos SHA-256 y checkout no puede
+          # descargar por SHA; por nombre de rama sí funciona.
+          ref: main
 
       - name: Instalar Rust con targets de Android
         uses: dtolnay/rust-toolchain@stable
