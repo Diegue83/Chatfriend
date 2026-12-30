@@ -27,7 +27,8 @@
         <label>
           Servidor
           <input id="auth-servidor" type="url" inputmode="url" autocomplete="url"
-                 placeholder="http://localhost:8080" required />
+                 value="https://chatfriend-vkob.onrender.com"
+                 placeholder="https://chatfriend-vkob.onrender.com" required />
         </label>
         <label>
           Nombre
@@ -72,7 +73,7 @@
     </div>
   </section>
 
-  <!-- ══════════ Vista principal: Chats | Amigos | Perfil | Admin ══════════ -->
+  <!-- ══════════ Vista principal: Chats | Grupos | Amigos | Perfil | Admin ══════════ -->
   <section id="vista-principal" class="vista" hidden>
     <header class="barra">
       <div class="barra-titulo">
@@ -84,8 +85,20 @@
       </div>
     </header>
 
-    <!-- Panel: Chats (DM con amigos + grupos, por actividad) -->
+    <!-- Panel: Chats (solo conversaciones privadas 1 a 1 con amigos) -->
     <div id="panel-chats" class="panel-principal">
+      <div class="contenido">
+        <p id="chats-error" class="error" hidden></p>
+        <ul id="lista-conversaciones" class="lista-conversaciones"></ul>
+        <p id="chats-vacio" class="vacio" hidden>
+          Todavía no tienes chats privados. Agrega amigos por su ID en la
+          pestaña Amigos; los grupos viven en su propia pestaña.
+        </p>
+      </div>
+    </div>
+
+    <!-- Panel: Grupos (crear, unirse con código y lista de grupos) -->
+    <div id="panel-grupos" class="panel-principal" hidden>
       <div class="contenido">
         <form id="form-crear-grupo" class="tarjeta">
           <h3>Crear grupo</h3>
@@ -111,12 +124,11 @@
             <button class="btn primario" type="submit">Unirse</button>
           </div>
         </form>
-
-        <p id="chats-error" class="error" hidden></p>
-        <ul id="lista-conversaciones" class="lista-conversaciones"></ul>
-        <p id="chats-vacio" class="vacio" hidden>
-          Todavía no tienes chats. Agrega amigos por su ID, crea un grupo
-          o únete a uno con código.
+        <p id="grupos-error" class="error" hidden></p>
+        <h3 class="seccion">Mis grupos</h3>
+        <ul id="lista-grupos" class="lista-conversaciones"></ul>
+        <p id="grupos-vacio" class="vacio" hidden>
+          Todavía no estás en ningún grupo. Crea uno o únete con un código.
         </p>
       </div>
     </div>
@@ -159,7 +171,17 @@
     <div id="panel-perfil" class="panel-principal" hidden>
       <div class="contenido">
         <div class="tarjeta centrado">
-          <div class="avatar-grande sin-pulso" aria-hidden="true">🙂</div>
+          <div id="perfil-avatar" class="avatar-grande sin-pulso" aria-hidden="true">🙂</div>
+          <div class="fila centrado acciones-foto">
+            <label class="btn pequeno" for="input-foto-perfil">📷 Cambiar foto</label>
+            <input id="input-foto-perfil" type="file" accept="image/*" hidden />
+            <button id="btn-quitar-foto" class="btn fantasma pequeno" type="button" hidden>
+              Quitar foto
+            </button>
+          </div>
+          <p class="mini">Tu foto solo la ven tus amigos aceptados. Ojo: a
+            diferencia de los mensajes, la foto de perfil no va cifrada de
+            extremo a extremo; el servidor la guarda restringida a amigos.</p>
           <h3 id="perfil-nombre"></h3>
           <p class="mini">Tu ID para que te agreguen como amigo:</p>
           <div class="id-grande" id="perfil-id"></div>
@@ -203,6 +225,11 @@
               <code id="invitacion-codigo"></code>
               <button id="btn-copiar-invitacion" class="btn" type="button">Copiar</button>
             </div>
+            <button id="btn-compartir-invitacion" class="btn primario ancho" type="button">
+              Compartir invitación
+            </button>
+            <p class="mini">Comparte el link de descarga de la app junto con
+              el código de invitación y el servidor.</p>
           </div>
         </div>
 
@@ -221,8 +248,11 @@
       <button class="nav-btn activa" data-seccion="chats" type="button">
         <span class="nav-icono" aria-hidden="true">💬</span>Chats
       </button>
+      <button class="nav-btn" data-seccion="grupos" type="button">
+        <span class="nav-icono" aria-hidden="true">👥</span>Grupos
+      </button>
       <button class="nav-btn" data-seccion="amigos" type="button">
-        <span class="nav-icono" aria-hidden="true">👥</span>Amigos
+        <span class="nav-icono" aria-hidden="true">🙋</span>Amigos
         <span id="amigos-insignia" class="insignia" hidden>0</span>
       </button>
       <button class="nav-btn" data-seccion="perfil" type="button">
@@ -238,6 +268,7 @@
   <section id="vista-sala" class="vista" hidden>
     <header class="barra">
       <button id="btn-volver" class="btn fantasma icono" type="button" aria-label="Volver">←</button>
+      <div id="sala-avatar" aria-hidden="true"></div>
       <div class="barra-titulo">
         <h2 id="sala-nombre"></h2>
         <p id="sala-meta" class="mini"></p>

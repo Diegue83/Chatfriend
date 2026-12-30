@@ -19,7 +19,11 @@
  *           POST /api/amigos/solicitar {codigo_publico} · GET /api/amigos
  *           POST /api/amigos/{solicitud_id}/aceptar|rechazar
  *           DELETE /api/amigos/{usuario_id}
- *   Chats   GET /api/conversaciones (DM + grupos, por actividad)
+ *   Chats   GET /api/conversaciones (DM + grupos, por actividad; la UI
+ *           los separa en pestañas Chats y Grupos)
+ *   Foto    POST /api/foto-perfil {foto_base64|null} (JPEG ≤512px; NO
+ *           va cifrada E2EE, solo la ven uno mismo y amigos aceptados)
+ *           GET /api/usuarios/{id}/foto (Bearer; 404 si no es amigo)
  *           POST /api/salas {nombre} · POST /api/salas/unirse {codigo}
  *           GET /api/salas/{id}/miembros
  *   Mens.   GET|POST /api/salas/{id}/mensajes · GET|POST /api/dm/{id}/mensajes
@@ -45,6 +49,17 @@
 
 // ───────────────────────── Estado ─────────────────────────
 
+// Servidor por defecto: la app ya viene apuntando aquí y el primer uso
+// no exige escribir nada. El campo Servidor sigue editable por si Diego
+// cambia de servidor; lo tecleado se guarda en localStorage.
+const SERVIDOR_POR_DEFECTO = "https://chatfriend-vkob.onrender.com";
+
+// Link de descarga que se comparte junto al código de invitación.
+// NOTA: el repo Diegue83/Chatfriend es PRIVADO, así que este link solo
+// funcionará para invitados si Diego publica el APK en un lugar
+// accesible (release público, Drive, etc.) y pone aquí esa URL.
+const URL_DESCARGA = "https://github.com/Diegue83/Chatfriend/releases/latest";
+
 const LS = {
   servidor: "mensajeria.servidor",
   token: "mensajeria.token",
@@ -52,14 +67,23 @@ const LS = {
 };
 
 const estado = {
-  servidor: localStorage.getItem(LS.servidor) || "http://localhost:8080",
+  // Migración: quien guardó el viejo defecto localhost pasa al servidor
+  // real; cualquier otro servidor tecleado se respeta.
+  servidor: (() => {
+    const guardado = localStorage.getItem(LS.servidor);
+    return !guardado || guardado === "http://localhost:8080"
+      ? SERVIDOR_POR_DEFECTO
+      : guardado;
+  })(),
   token: localStorage.getItem(LS.token) || null,
   usuario: JSON.parse(localStorage.getItem(LS.usuario) || "null"),
-  // Usuario: {id, nombre, codigo_publico, estado, es_admin, clave_publica}
+  // Usuario propio: {id, nombre, codigo_publico, estado, es_admin, clave_publica, tiene_foto}
+  // Otros usuarios llegan en vista reducida: {id, nombre, clave_publica, tiene_foto}
+  // (sin su código CF: nadie ve el ID de otro si no se lo compartió).
   miClavePublica: null,   // JWK string de este dispositivo
   miHuella: "",
-  seccion: "chats",       // chats | amigos | perfil | admin
-  conversaciones: [],     // [{tipo:"dm"|"grupo", id, nombre, codigo, codigo_publico, en_linea, ultimo_mensaje_en}]
+  seccion: "chats",       // chats | grupos | amigos | perfil | admin
+  conversaciones: [],     // [{tipo:"dm"|"grupo", id, nombre, codigo, tiene_foto, en_linea, ultimo_mensaje_en}]
   amigosDatos: { amigos: [], recibidas: [], enviadas: [] },
   usuariosAdmin: [],
   conversacion: null,     // {modo:"sala", sala, miembros} | {modo:"dm", amigo}
@@ -109,7 +133,7 @@ function guardarSesion() {
 function normalizarServidor(valor) {
   let s = (valor || "").trim().replace(/\/+$/, "");
   if (s && !/^https?:\/\//i.test(s)) s = "http://" + s;
-  return s || "http://localhost:8080";
+  return s || SERVIDOR_POR_DEFECTO;
 }
 
 function formatearHora(iso) {
@@ -137,8 +161,49 @@ function boton(texto, clase, alPulsar) {
   return b;
 }
 
-function avatarDe(nombre) {
-  return el("div", "sala-avatar", (nombre || "?").trim().charAt(0).toUpperCase());
+const cacheFotos = new Map(); // usuarioId -> Promise<objectURL|null>
+
+/**
+ * Avatar con foto de perfil si la tiene (y el servidor nos deja verla:
+ * solo amigos aceptados y uno mismo) y con la inicial como respaldo.
+ * La foto se baja con el token; nunca hay URL pública.
+ */
+function avatarDe(nombre, usuarioId, tieneFoto) {
+  const nodo = el("div", "sala-avatar", (nombre || "?").trim().charAt(0).toUpperCase());
+  if (usuarioId != null && tieneFoto) {
+    cargarFotoPerfil(usuarioId).then((url) => {
+      if (!url || !nodo.isConnected) return;
+      const img = document.createElement("img");
+      img.alt = "";
+      img.src = url;
+      nodo.replaceChildren(img);
+    }).catch(() => {});
+  }
+  return nodo;
+}
+
+function cargarFotoPerfil(usuarioId) {
+  if (!cacheFotos.has(usuarioId)) {
+    cacheFotos.set(usuarioId, (async () => {
+      try {
+        const resp = await fetch(
+          estado.servidor + "/api/usuarios/" + usuarioId + "/foto",
+          { headers: { Authorization: "Bearer " + estado.token } });
+        if (!resp.ok) return null; // sin foto o no somos amigos: iniciales
+        return URL.createObjectURL(await resp.blob());
+      } catch {
+        return null;
+      }
+    })());
+  }
+  return cacheFotos.get(usuarioId);
+}
+
+/** Olvida la foto cacheada de un usuario (al cambiar/quitar la propia). */
+function invalidarFotoPerfil(usuarioId) {
+  const previa = cacheFotos.get(usuarioId);
+  cacheFotos.delete(usuarioId);
+  if (previa) previa.then((url) => { if (url) URL.revokeObjectURL(url); }).catch(() => {});
 }
 
 // ───────────────────────── REST ─────────────────────────
@@ -292,17 +357,17 @@ function mostrarVista(nombre) {
   }
 }
 
-const TITULOS_SECCION = { chats: "Chats", amigos: "Amigos", perfil: "Perfil", admin: "Admin" };
+const TITULOS_SECCION = { chats: "Chats", grupos: "Grupos", amigos: "Amigos", perfil: "Perfil", admin: "Admin" };
 
 function cambiarSeccion(seccion) {
   estado.seccion = seccion;
-  for (const s of ["chats", "amigos", "perfil", "admin"]) {
+  for (const s of ["chats", "grupos", "amigos", "perfil", "admin"]) {
     $("panel-" + s).hidden = s !== seccion;
   }
   document.querySelectorAll(".nav-btn").forEach((b) =>
     b.classList.toggle("activa", b.dataset.seccion === seccion));
   $("principal-titulo").textContent = TITULOS_SECCION[seccion];
-  if (seccion === "chats") cargarConversaciones();
+  if (seccion === "chats" || seccion === "grupos") cargarConversaciones();
   if (seccion === "amigos") cargarAmigos();
   if (seccion === "perfil") pintarPerfil();
   if (seccion === "admin") cargarAdmin();
@@ -361,6 +426,7 @@ function cerrarSesion() {
   estado.amigosDatos = { amigos: [], recibidas: [], enviadas: [] };
   estado.miClavePublica = null;
   estado.miHuella = "";
+  for (const id of [...cacheFotos.keys()]) invalidarFotoPerfil(id);
   guardarSesion();
   desconectarWS();
   mostrarVista("auth");
@@ -486,6 +552,20 @@ async function comprobarEstado() {
 
 function pintarPerfil() {
   if (!estado.usuario) return;
+  const avatar = $("perfil-avatar");
+  avatar.replaceChildren();
+  if (estado.usuario.tiene_foto) {
+    cargarFotoPerfil(estado.usuario.id).then((url) => {
+      if (!url) return;
+      const img = document.createElement("img");
+      img.alt = "Tu foto de perfil";
+      img.src = url;
+      avatar.replaceChildren(img);
+    }).catch(() => {});
+  } else {
+    avatar.textContent = "🙂";
+  }
+  $("btn-quitar-foto").hidden = !estado.usuario.tiene_foto;
   $("perfil-nombre").textContent = estado.usuario.nombre;
   $("perfil-id").textContent = estado.usuario.codigo_publico || "—";
   $("perfil-huella").textContent = estado.miHuella || "—";
@@ -495,7 +575,92 @@ function pintarPerfil() {
     " · Servidor: " + estado.servidor.replace(/^https?:\/\//, "");
 }
 
-// ───────────────────────── Chats (DM + grupos) ─────────────────────────
+/**
+ * Reduce la imagen elegida a un JPEG cuadrado de máx. 512px (recorte
+ * centrado) y devuelve su base64 sin el prefijo data:. La foto NO va
+ * cifrada E2EE: el servidor la guarda y solo la sirve a amigos.
+ */
+async function procesarFotoPerfil(archivo) {
+  const bitmap = await createImageBitmap(archivo).catch(() => null);
+  let fuente = bitmap;
+  let ancho, alto;
+  if (bitmap) {
+    ancho = bitmap.width; alto = bitmap.height;
+  } else {
+    // Respaldo sin createImageBitmap: <img> con object URL.
+    const url = URL.createObjectURL(archivo);
+    try {
+      fuente = await new Promise((resolver, rechazar) => {
+        const img = new Image();
+        img.onload = () => resolver(img);
+        img.onerror = rechazar;
+        img.src = url;
+      });
+      ancho = fuente.naturalWidth; alto = fuente.naturalHeight;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  const lado = Math.min(ancho, alto);
+  const destino = Math.min(512, lado);
+  const lienzo = document.createElement("canvas");
+  lienzo.width = destino;
+  lienzo.height = destino;
+  lienzo.getContext("2d").drawImage(
+    fuente, (ancho - lado) / 2, (alto - lado) / 2, lado, lado,
+    0, 0, destino, destino);
+  if (bitmap && bitmap.close) bitmap.close();
+  const blob = await new Promise((resolver) =>
+    lienzo.toBlob(resolver, "image/jpeg", 0.85));
+  if (!blob) throw new Error("No se pudo procesar la imagen.");
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binario = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binario += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binario);
+}
+
+async function cambiarFotoPerfil(evento) {
+  const input = evento.target;
+  const archivo = input.files && input.files[0];
+  input.value = "";
+  if (!archivo) return;
+  if (!/^image\//.test(archivo.type)) {
+    toast("Elige una imagen para tu foto de perfil.");
+    return;
+  }
+  try {
+    const fotoBase64 = await procesarFotoPerfil(archivo);
+    estado.usuario = await api("/api/foto-perfil", {
+      method: "POST",
+      body: { foto_base64: fotoBase64 },
+    });
+    guardarSesion();
+    invalidarFotoPerfil(estado.usuario.id);
+    pintarPerfil();
+    toast("Foto de perfil actualizada. Solo la ven tus amigos. 📷");
+  } catch (e) {
+    toast("No se pudo subir la foto: " + e.message);
+  }
+}
+
+async function quitarFotoPerfil() {
+  try {
+    estado.usuario = await api("/api/foto-perfil", {
+      method: "POST",
+      body: { foto_base64: null },
+    });
+    guardarSesion();
+    invalidarFotoPerfil(estado.usuario.id);
+    pintarPerfil();
+    toast("Foto de perfil quitada.");
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+// ───────────────── Chats (DM) y Grupos, pestañas separadas ─────────────────
 
 async function cargarConversaciones() {
   if (!estado.token) return;
@@ -509,21 +674,30 @@ async function cargarConversaciones() {
 }
 
 function pintarConversaciones() {
-  const lista = $("lista-conversaciones");
-  lista.replaceChildren();
   const ordenadas = [...estado.conversaciones].sort((a, b) =>
     String(b.ultimo_mensaje_en || "").localeCompare(String(a.ultimo_mensaje_en || "")));
-  $("chats-vacio").hidden = ordenadas.length > 0;
-  for (const conv of ordenadas) {
+  pintarListaConversaciones(
+    $("lista-conversaciones"), $("chats-vacio"),
+    ordenadas.filter((c) => c.tipo === "dm"));
+  pintarListaConversaciones(
+    $("lista-grupos"), $("grupos-vacio"),
+    ordenadas.filter((c) => c.tipo === "grupo"));
+}
+
+function pintarListaConversaciones(lista, vacio, conversaciones) {
+  lista.replaceChildren();
+  vacio.hidden = conversaciones.length > 0;
+  for (const conv of conversaciones) {
     const li = el("li");
-    li.appendChild(avatarDe(conv.nombre));
+    li.appendChild(avatarDe(conv.nombre,
+      conv.tipo === "dm" ? conv.id : null, conv.tiene_foto));
     const info = el("div", "sala-info");
     const nombre = el("div", "nombre", conv.nombre || "(sin nombre)");
     if (conv.tipo === "grupo") nombre.appendChild(el("span", "chip", " grupo"));
     info.appendChild(nombre);
     info.appendChild(el("div", "mini",
       conv.tipo === "dm"
-        ? (conv.codigo_publico || "") + (conv.en_linea ? " · en línea" : " · sin conexión")
+        ? (conv.en_linea ? "en línea" : "sin conexión")
         : "Grupo · Código: " + (conv.codigo || "")));
     li.appendChild(info);
     const meta = el("div", "conv-meta");
@@ -544,23 +718,17 @@ async function abrirConversacionDeLista(conv) {
     abrirSala({ id: conv.id, nombre: conv.nombre, codigo: conv.codigo });
     return;
   }
-  // DM: conv.id es el id del amigo; su clave pública viene de Amigos o de buscar.
+  // DM: conv.id es el id del amigo; su clave pública viene de Amigos
+  // (ya no viaja su código CF en la lista de conversaciones).
   let amigo = estado.amigosDatos.amigos.find((a) => a.id === conv.id);
-  if (!amigo && conv.codigo_publico) {
-    try {
-      const datos = await api("/api/usuarios/buscar?codigo=" +
-        encodeURIComponent(conv.codigo_publico));
-      amigo = { ...datos.usuario, en_linea: conv.en_linea };
-    } catch (e) {
-      toast(e.message);
-      return;
-    }
+  if (!amigo) {
+    await cargarAmigos();
+    amigo = estado.amigosDatos.amigos.find((a) => a.id === conv.id);
   }
   if (!amigo) {
     amigo = {
-      id: conv.id, nombre: conv.nombre,
-      codigo_publico: conv.codigo_publico, en_linea: conv.en_linea,
-      clave_publica: null,
+      id: conv.id, nombre: conv.nombre, en_linea: conv.en_linea,
+      clave_publica: null, tiene_foto: conv.tiene_foto,
     };
   }
   abrirDM(amigo);
@@ -580,7 +748,7 @@ async function crearGrupo(evento) {
     toast("Grupo «" + sala.nombre + "» creado. Comparte el código " + sala.codigo);
     await cargarConversaciones();
   } catch (e) {
-    mostrarError("chats-error", e.message);
+    mostrarError("grupos-error", e.message);
   }
 }
 
@@ -594,7 +762,7 @@ async function unirseGrupo(evento) {
     await cargarConversaciones();
     if (sala && sala.id) abrirSala(sala);
   } catch (e) {
-    mostrarError("chats-error", e.message);
+    mostrarError("grupos-error", e.message);
   }
 }
 
@@ -623,7 +791,8 @@ function filaPersona(usuario, opciones = {}) {
   if (opciones.enLinea != null) {
     li.appendChild(el("span", "presencia-punto" + (opciones.enLinea ? "" : " apagado")));
   }
-  li.appendChild(avatarDe(usuario.nombre));
+  li.appendChild(avatarDe(usuario.nombre,
+    opciones.foto ? usuario.id : null, opciones.foto && usuario.tiene_foto));
   const info = el("div", "sala-info");
   const nombre = el("div", "nombre", usuario.nombre || "(sin nombre)");
   if (usuario.es_admin) nombre.appendChild(el("span", "chip admin", " admin"));
@@ -631,10 +800,20 @@ function filaPersona(usuario, opciones = {}) {
     nombre.appendChild(el("span", "chip " + usuario.estado, " " + usuario.estado));
   }
   info.appendChild(nombre);
-  info.appendChild(el("div", "mini",
-    (usuario.codigo_publico || "") +
-    (opciones.enLinea != null ? (opciones.enLinea ? " · en línea" : " · sin conexión") : "") +
-    (opciones.extra ? " · " + opciones.extra : "")));
+  // El código CF solo se muestra donde ya se conoce legítimamente:
+  // resultado de buscar por ese código y panel del admin. En amigos,
+  // solicitudes y grupos no se expone el ID de nadie.
+  const partesMini = [];
+  if (opciones.mostrarCodigo && usuario.codigo_publico) {
+    partesMini.push(usuario.codigo_publico);
+  }
+  if (opciones.enLinea != null) {
+    partesMini.push(opciones.enLinea ? "en línea" : "sin conexión");
+  }
+  if (opciones.extra) partesMini.push(opciones.extra);
+  if (partesMini.length) {
+    info.appendChild(el("div", "mini", partesMini.join(" · ")));
+  }
   if (opciones.huella) {
     const registro = estado.registroClaves[usuario.id];
     if (!usuario.clave_publica) {
@@ -709,6 +888,7 @@ function pintarAmigos() {
     listaAmigos.appendChild(filaPersona(amigo, {
       enLinea: !!amigo.en_linea,
       huella: true,
+      foto: true,
       acciones,
     }));
   }
@@ -785,7 +965,7 @@ function pintarResultadoBusqueda() {
     }));
   }
   const lista = el("ul", "lista-personas");
-  lista.appendChild(filaPersona(usuario, { huella: true, acciones }));
+  lista.appendChild(filaPersona(usuario, { huella: true, mostrarCodigo: true, acciones }));
   contenedor.appendChild(lista);
   contenedor.hidden = false;
 }
@@ -862,6 +1042,7 @@ function pintarAdmin() {
   for (const usuario of pendientes) {
     listaPendientes.appendChild(filaPersona(usuario, {
       chipEstado: true,
+      mostrarCodigo: true,
       acciones: accionesAdmin(usuario),
     }));
   }
@@ -870,6 +1051,7 @@ function pintarAdmin() {
   for (const usuario of estado.usuariosAdmin) {
     listaUsuarios.appendChild(filaPersona(usuario, {
       chipEstado: true,
+      mostrarCodigo: true,
       extra: estado.usuario && usuario.id === estado.usuario.id ? "tú" : null,
       acciones: accionesAdmin(usuario),
     }));
@@ -883,9 +1065,40 @@ async function generarInvitacion() {
     $("invitacion-creada").hidden = false;
     $("btn-copiar-invitacion").onclick = () =>
       copiarTexto(datos.codigo, "Código de invitación");
+    $("btn-compartir-invitacion").onclick = () =>
+      compartirInvitacion(datos.codigo);
     toast("Código de invitación generado.");
   } catch (e) {
     mostrarError("admin-error", e.message);
+  }
+}
+
+/**
+ * Comparte la invitación completa: descarga de la app + código de
+ * invitación + servidor. Usa la hoja de compartir del sistema si
+ * existe (navigator.share) y si no copia el texto al portapapeles.
+ */
+async function compartirInvitacion(codigo) {
+  const texto =
+    "¡Te invito a Chatfriend! 💬\n" +
+    "Descarga la app: " + URL_DESCARGA + "\n" +
+    "Código de invitación: " + codigo + "\n" +
+    "Servidor: " + estado.servidor + "\n" +
+    "Al crear tu cuenta pega el código de invitación y entras directo.";
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: "Invitación a Chatfriend", text: texto });
+      return;
+    } catch (e) {
+      if (e && e.name === "AbortError") return; // canceló: no insistir
+      // Sin hoja de compartir usable: cae al portapapeles.
+    }
+  }
+  try {
+    await navigator.clipboard.writeText(texto);
+    toast("Invitación copiada: pégala donde quieras compartirla. 📋");
+  } catch {
+    toast(texto);
   }
 }
 
@@ -1048,6 +1261,7 @@ function prepararVistaConversacion() {
 
 async function abrirSala(sala) {
   estado.conversacion = { modo: "sala", sala, miembros: [] };
+  $("sala-avatar").replaceChildren(avatarDe(sala.nombre));
   $("sala-nombre").textContent = sala.nombre;
   $("sala-meta").textContent = "Grupo · Código: " + sala.codigo;
   $("pestanas-sala").hidden = false;
@@ -1064,6 +1278,8 @@ async function abrirSala(sala) {
 
 async function abrirDM(amigo) {
   estado.conversacion = { modo: "dm", amigo };
+  $("sala-avatar").replaceChildren(
+    avatarDe(amigo.nombre, amigo.id, amigo.tiene_foto));
   $("sala-nombre").textContent = amigo.nombre;
   pintarMetaDM();
   $("pestanas-sala").hidden = false; // Chat + Agenda también en DM
@@ -1081,7 +1297,7 @@ function pintarMetaDM() {
   const conv = estado.conversacion;
   if (!conv || conv.modo !== "dm") return;
   $("sala-meta").textContent =
-    conv.amigo.codigo_publico + (conv.amigo.en_linea ? " · en línea" : " · sin conexión");
+    conv.amigo.en_linea ? "en línea" : "sin conexión";
 }
 
 function actualizarBotonLlamarDM() {
@@ -1097,10 +1313,12 @@ function actualizarBotonLlamarDM() {
 }
 
 function volverAChats() {
+  const eraGrupo = estado.conversacion && estado.conversacion.modo === "sala";
   estado.conversacion = null;
   cerrarVisor();
   mostrarVista("principal");
-  cambiarSeccion("chats"); // recarga la lista ordenada por actividad
+  // De un grupo se vuelve a Grupos; de un DM, a Chats.
+  cambiarSeccion(eraGrupo ? "grupos" : "chats");
 }
 
 function cambiarPanel(panel) {
@@ -1138,17 +1356,16 @@ async function obtenerDestinatarios() {
       throw new Error("No se pudieron cargar los miembros del grupo.");
     }
   } else {
-    // Clave fresca del amigo (pudo cambiar de dispositivo).
-    if (conv.amigo.codigo_publico) {
-      const datos = await api("/api/usuarios/buscar?codigo=" +
-        encodeURIComponent(conv.amigo.codigo_publico));
-      if (datos.relacion !== "amigos") {
-        throw new Error("Ya no son amigos: no se puede enviar el mensaje.");
-      }
-      conv.amigo = { ...conv.amigo, ...datos.usuario };
-      await registrarClaveVista(conv.amigo);
-      pintarMetaDM();
+    // Clave fresca del amigo desde Amigos (pudo cambiar de dispositivo);
+    // si ya no aparece como amigo aceptado, no se envía nada.
+    await cargarAmigos();
+    const fresco = estado.amigosDatos.amigos.find((a) => a.id === conv.amigo.id);
+    if (!fresco) {
+      throw new Error("Ya no son amigos: no se puede enviar el mensaje.");
     }
+    conv.amigo = { ...conv.amigo, ...fresco };
+    await registrarClaveVista(conv.amigo);
+    pintarMetaDM();
     destinatarios = [
       { id: estado.usuario.id, nombre: estado.usuario.nombre, clave_publica: estado.miClavePublica },
       conv.amigo,
@@ -1239,7 +1456,17 @@ function pintarMensaje(mensaje, enVivo) {
     const propio = estado.usuario && mensaje.autor_id === estado.usuario.id;
 
     const burbuja = el("div", "mensaje" + (propio ? " propio" : ""));
-    if (!propio) burbuja.appendChild(el("div", "autor", mensaje.autor_nombre || "Alguien"));
+    if (!propio) {
+      const autor = el("div", "autor");
+      const conv = estado.conversacion;
+      const miembro = conv && conv.modo === "sala"
+        ? conv.miembros.find((m) => m.id === mensaje.autor_id)
+        : null;
+      autor.appendChild(avatarDe(
+        mensaje.autor_nombre, mensaje.autor_id, miembro && miembro.tiene_foto));
+      autor.appendChild(el("span", null, mensaje.autor_nombre || "Alguien"));
+      burbuja.appendChild(autor);
+    }
 
     const plano = await descifrarMensaje(mensaje);
     if (estado.conversacion !== convAlPintar) return;
@@ -1567,6 +1794,9 @@ function pintarPresencia() {
   for (const usuario of otros) {
     const li = el("li");
     li.appendChild(el("span", "presencia-punto"));
+    const amigoPresente = estado.amigosDatos.amigos.find((a) => a.id === usuario.id);
+    li.appendChild(avatarDe(usuario.nombre, usuario.id,
+      amigoPresente && amigoPresente.tiene_foto));
     const info = el("div", "sala-info");
     info.appendChild(el("div", "nombre", usuario.nombre));
     info.appendChild(el("div", "mini", "En línea"));
@@ -1887,6 +2117,8 @@ function iniciar() {
   $("form-crear-grupo").addEventListener("submit", crearGrupo);
   $("form-unirse-grupo").addEventListener("submit", unirseGrupo);
   $("form-buscar-amigo").addEventListener("submit", buscarAmigo);
+  $("input-foto-perfil").addEventListener("change", cambiarFotoPerfil);
+  $("btn-quitar-foto").addEventListener("click", quitarFotoPerfil);
   $("btn-copiar-id").addEventListener("click", () =>
     copiarTexto(estado.usuario.codigo_publico, "Tu ID"));
   $("btn-generar-invitacion").addEventListener("click", generarInvitacion);
