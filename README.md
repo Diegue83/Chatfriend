@@ -162,11 +162,51 @@ listos. Pasos:
 2. En la pestaña **Actions**, corre el workflow
    *Compilar app Android y servidor* (también corre solo al hacer
    push a `main` tocando `app/` o `servidor/`).
-3. Descarga los artefactos: `mensajeria-apk-debug` (APK instalable
-   directo en el teléfono) y `servidor-mensajeria-linux`.
+3. Descarga los artefactos: `chatfriend-apk-release` (APK release
+   optimizado y firmado, instalable directo en el teléfono y ligero
+   para compartir por WhatsApp) y `servidor-mensajeria-linux`.
 
-El APK es de depuración: sirve para probar entre amigos, no para
-Play Store (eso requiere firma con tu keystore, ver abajo).
+La firma del APK release se hace en el propio GitHub: si no hay
+secrets de firma configurados, el workflow genera una llave
+(keystore) desechable en el runner en cada corrida.
+
+> **Advertencia:** con la llave desechable, **cada corrida firma con
+> una llave distinta**. Android no permite instalar la versión nueva
+> encima de la anterior: hay que **desinstalar la app antes** de
+> instalar la nueva, y al desinstalar se borran los datos locales,
+> incluida la llave privada E2EE del dispositivo (se pierde el
+> historial cifrado en ese teléfono y tu huella cambia para tus
+> amigos). Para poder actualizar sin desinstalar, fija una llave
+> persistente con secrets:
+
+### Fijar la llave de firma (una sola vez)
+
+1. Genera tu keystore en tu computadora (requiere Java/keytool) y
+   guárdalo respaldado; si lo pierdes, no podrás actualizar la app:
+
+   ```bash
+   keytool -genkeypair -v -keystore chatfriend-release.jks \
+     -alias chatfriend -keyalg RSA -keysize 2048 -validity 10000
+   ```
+
+2. Conviértelo a base64 en una sola línea:
+
+   ```bash
+   base64 -w0 chatfriend-release.jks   # en macOS: base64 -i chatfriend-release.jks
+   ```
+
+3. En GitHub: repo → **Settings → Secrets and variables → Actions →
+   New repository secret**, crea estos 4 secrets:
+   - `KEYSTORE_BASE64`: la salida del paso 2.
+   - `KEYSTORE_PASSWORD`: contraseña del keystore.
+   - `KEY_ALIAS`: el alias (p. ej. `chatfriend`).
+   - `KEY_PASSWORD`: contraseña de la llave.
+
+Con esos secrets el workflow usa siempre la misma llave y las
+versiones nuevas se instalan encima sin perder datos. Sin ellos,
+sigue funcionando con la llave desechable y la advertencia de arriba.
+Para Play Store además haría falta subir un AAB firmado con esa
+misma llave persistente.
 
 ### Localmente
 
@@ -232,10 +272,12 @@ generado y declara el servicio y permisos en el
 - **Notificaciones push**: sin FCM, los mensajes y recordatorios solo
   llegan con la app abierta/conectada. Producción necesita Firebase
   Cloud Messaging y registrar el token del dispositivo en el servidor.
-- **Firma del APK**: genera tu keystore, configura la firma en el
-  proyecto Android y compila en release para distribuir o subir a
-  Play Store. Guarda el keystore respaldado: si lo pierdes, no
-  puedes actualizar la app publicada.
+- **Firma del APK**: el workflow ya compila release firmado con una
+  llave generada en GitHub (desechable por corrida si no fijas
+  secrets; ver «Fijar la llave de firma» arriba). Para distribuir en
+  serio o subir a Play Store, fija tu keystore persistente con los
+  secrets y guárdalo respaldado: si lo pierdes, no puedes actualizar
+  la app publicada.
 - **Endurecimiento**: límite de intentos de login, expiración de
   sesiones, cuotas de subida por usuario, respaldos de la base de
   datos y de `uploads/`, y logs.
