@@ -54,11 +54,6 @@
 // cambia de servidor; lo tecleado se guarda en localStorage.
 const SERVIDOR_POR_DEFECTO = "https://chatfriend-vkob.onrender.com";
 
-// Link de descarga que se comparte junto al código de invitación.
-// NOTA: el repo Diegue83/Chatfriend es PRIVADO, así que este link solo
-// funcionará para invitados si Diego publica el APK en un lugar
-// accesible (release público, Drive, etc.) y pone aquí esa URL.
-const URL_DESCARGA = "https://github.com/Diegue83/Chatfriend/releases/latest";
 
 const LS = {
   servidor: "mensajeria.servidor",
@@ -1074,16 +1069,15 @@ async function generarInvitacion() {
 }
 
 /**
- * Comparte la invitación completa: descarga de la app + código de
- * invitación + servidor. Usa la hoja de compartir del sistema si
+ * Comparte solo el código de invitación (el APK lo comparte Diego
+ * por WhatsApp u otro medio; el servidor ya viene en la app).
+ * Usa la hoja de compartir del sistema si
  * existe (navigator.share) y si no copia el texto al portapapeles.
  */
 async function compartirInvitacion(codigo) {
   const texto =
     "¡Te invito a Chatfriend! 💬\n" +
-    "Descarga la app: " + URL_DESCARGA + "\n" +
     "Código de invitación: " + codigo + "\n" +
-    "Servidor: " + estado.servidor + "\n" +
     "Al crear tu cuenta pega el código de invitación y entras directo.";
   if (navigator.share) {
     try {
