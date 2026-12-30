@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Mensajería</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="main.js" defer></script>
+</head>
+<body>
+
+  <!-- ══════════ Vista: login / registro ══════════ -->
+  <section id="vista-auth" class="vista">
+    <div class="auth-caja">
+      <div class="logo" aria-hidden="true">💬</div>
+      <h1>Mensajería</h1>
+      <p class="subtitulo">Chatea, comparte fotos y videos, llama y agenda con tu sala.</p>
+
+      <div class="segmentado" role="tablist">
+        <button id="tab-login" class="seg activo" type="button">Iniciar sesión</button>
+        <button id="tab-registro" class="seg" type="button">Crear cuenta</button>
+      </div>
+
+      <form id="form-auth">
+        <label>
+          Servidor
+          <input id="auth-servidor" type="url" inputmode="url" autocomplete="url"
+                 placeholder="http://localhost:8080" required />
+        </label>
+        <label>
+          Nombre
+          <input id="auth-nombre" type="text" autocomplete="username"
+                 placeholder="Tu nombre" required maxlength="40" />
+        </label>
+        <label>
+          Clave
+          <input id="auth-clave" type="password" autocomplete="current-password"
+                 placeholder="••••••••" required />
+        </label>
+        <p id="auth-error" class="error" hidden></p>
+        <button id="auth-boton" class="btn primario ancho" type="submit">Entrar</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- ══════════ Vista: lista de salas ══════════ -->
+  <section id="vista-salas" class="vista" hidden>
+    <header class="barra">
+      <div>
+        <h2>Mis salas</h2>
+        <p id="salas-usuario" class="mini"></p>
+      </div>
+      <div class="barra-acciones">
+        <span id="estado-conexion" class="punto" title="Conexión"></span>
+        <button id="btn-salir" class="btn fantasma" type="button">Salir</button>
+      </div>
+    </header>
+
+    <div class="contenido">
+      <form id="form-crear-sala" class="tarjeta">
+        <h3>Crear sala</h3>
+        <div class="fila">
+          <input id="crear-sala-nombre" type="text" placeholder="Nombre de la sala"
+                 maxlength="60" required />
+          <button class="btn primario" type="submit">Crear</button>
+        </div>
+        <div id="sala-creada" class="codigo-caja" hidden>
+          <p>Comparte este código para invitar:</p>
+          <div class="fila">
+            <code id="sala-creada-codigo"></code>
+            <button id="btn-copiar-codigo" class="btn" type="button">Copiar</button>
+          </div>
+        </div>
+      </form>
+
+      <form id="form-unirse" class="tarjeta">
+        <h3>Unirse con código</h3>
+        <div class="fila">
+          <input id="unirse-codigo" type="text" placeholder="Código de invitación"
+                 autocomplete="off" required />
+          <button class="btn primario" type="submit">Unirse</button>
+        </div>
+      </form>
+
+      <p id="salas-error" class="error" hidden></p>
+      <ul id="lista-salas" class="lista-salas"></ul>
+      <p id="salas-vacio" class="vacio" hidden>
+        Todavía no estás en ninguna sala. Crea una o únete con un código.
+      </p>
+    </div>
+  </section>
+
+  <!-- ══════════ Vista: sala (chat / agenda / llamadas) ══════════ -->
+  <section id="vista-sala" class="vista" hidden>
+    <header class="barra">
+      <button id="btn-volver" class="btn fantasma icono" type="button" aria-label="Volver">←</button>
+      <div class="barra-titulo">
+        <h2 id="sala-nombre"></h2>
+        <p id="sala-meta" class="mini"></p>
+      </div>
+      <button id="btn-copiar-codigo-sala" class="btn fantasma" type="button">Código</button>
+    </header>
+
+    <nav class="pestanas">
+      <button class="pestana activa" data-panel="chat" type="button">Chat</button>
+      <button class="pestana" data-panel="agenda" type="button">Agenda</button>
+      <button class="pestana" data-panel="llamadas" type="button">
+        Llamar <span id="presencia-cuenta" class="insignia" hidden>0</span>
+      </button>
+    </nav>
+
+    <!-- Panel chat -->
+    <div id="panel-chat" class="panel">
+      <div id="mensajes" class="mensajes"></div>
+      <form id="form-mensaje" class="composer">
+        <label class="btn icono adjuntar" title="Adjuntar foto o video">
+          📎
+          <input id="input-archivo" type="file" accept="image/*,video/*" hidden />
+        </label>
+        <input id="input-texto" type="text" placeholder="Escribe un mensaje…"
+               autocomplete="off" maxlength="2000" />
+        <button class="btn primario icono" type="submit" aria-label="Enviar">➤</button>
+      </form>
+      <p id="subiendo" class="mini subiendo" hidden>Subiendo archivo…</p>
+    </div>
+
+    <!-- Panel agenda -->
+    <div id="panel-agenda" class="panel" hidden>
+      <div class="contenido">
+        <form id="form-evento" class="tarjeta">
+          <h3>Nuevo evento</h3>
+          <label>
+            Título
+            <input id="evento-titulo" type="text" placeholder="Ej. Cumpleaños" maxlength="80" required />
+          </label>
+          <label>
+            Descripción
+            <input id="evento-descripcion" type="text" placeholder="Opcional" maxlength="300" />
+          </label>
+          <label>
+            Fecha y hora
+            <input id="evento-fecha" type="datetime-local" required />
+          </label>
+          <button class="btn primario ancho" type="submit">Agendar</button>
+        </form>
+        <h3 class="seccion">Próximos eventos</h3>
+        <ul id="lista-eventos" class="lista-eventos"></ul>
+        <p id="eventos-vacio" class="vacio" hidden>No hay eventos en esta sala.</p>
+      </div>
+    </div>
+
+    <!-- Panel llamadas / presencia -->
+    <div id="panel-llamadas" class="panel" hidden>
+      <div class="contenido">
+        <p class="mini">Personas conectadas ahora en esta sala. Toca «Llamar» para
+          una llamada de audio 1 a 1.</p>
+        <ul id="lista-presencia" class="lista-presencia"></ul>
+        <p id="presencia-vacio" class="vacio" hidden>
+          Nadie más está conectado en este momento.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══════════ Llamada entrante ══════════ -->
+  <div id="modal-entrante" class="modal" hidden>
+    <div class="modal-caja">
+      <div class="avatar-grande" aria-hidden="true">📞</div>
+      <h3 id="entrante-nombre"></h3>
+      <p class="mini">Llamada de audio entrante…</p>
+      <div class="fila centrado">
+        <button id="btn-rechazar" class="btn peligro" type="button">Rechazar</button>
+        <button id="btn-aceptar" class="btn exito" type="button">Aceptar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══════════ Pantalla de llamada ══════════ -->
+  <div id="pantalla-llamada" class="modal" hidden>
+    <div class="modal-caja">
+      <div class="avatar-grande" aria-hidden="true">🎧</div>
+      <h3 id="llamada-nombre"></h3>
+      <p id="llamada-estado" class="mini">Conectando…</p>
+      <div class="fila centrado">
+        <button id="btn-mute" class="btn" type="button">Silenciar</button>
+        <button id="btn-colgar" class="btn peligro" type="button">Colgar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Audio remoto de la llamada WebRTC -->
+  <audio id="audio-remoto" autoplay></audio>
+
+  <!-- Avisos flotantes (recordatorios, errores, etc.) -->
+  <div id="toasts" aria-live="polite"></div>
+
+</body>
+</html>
