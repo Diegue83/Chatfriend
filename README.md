@@ -244,8 +244,8 @@ generado y declara el servicio y permisos en el
    se agregan buscándose por ese ID exacto y aceptando la solicitud
    de amistad. No hay directorio público.
 4. La app ya viene apuntando al servidor
-   `https://chatfriend-vkob.onrender.com` (el campo Servidor sigue
-   editable por si cambias de servidor). En **Chats** ves solo tus
+   `https://chatfriend-vkob.onrender.com`, fijo en el código: no hay
+   campo de URL en la interfaz. En **Chats** ves solo tus
    conversaciones privadas 1 a 1; los grupos viven en su propia
    pestaña **Grupos**, donde los creas, te unes con código y ves tu
    lista de grupos (solo usuarios aprobados pueden unirse). Al
