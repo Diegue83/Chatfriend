@@ -49,27 +49,18 @@
 
 // ───────────────────────── Estado ─────────────────────────
 
-// Servidor por defecto: la app ya viene apuntando aquí y el primer uso
-// no exige escribir nada. El campo Servidor sigue editable por si Diego
-// cambia de servidor; lo tecleado se guarda en localStorage.
-const SERVIDOR_POR_DEFECTO = "https://chatfriend-vkob.onrender.com";
+// Servidor fijo de la app: no hay campo de URL en la interfaz ni se
+// guarda en localStorage. Para cambiar de servidor se edita esta línea.
+const SERVIDOR = "https://chatfriend-vkob.onrender.com";
 
 
 const LS = {
-  servidor: "mensajeria.servidor",
   token: "mensajeria.token",
   usuario: "mensajeria.usuario",
 };
 
 const estado = {
-  // Migración: quien guardó el viejo defecto localhost pasa al servidor
-  // real; cualquier otro servidor tecleado se respeta.
-  servidor: (() => {
-    const guardado = localStorage.getItem(LS.servidor);
-    return !guardado || guardado === "http://localhost:8080"
-      ? SERVIDOR_POR_DEFECTO
-      : guardado;
-  })(),
+  servidor: SERVIDOR,
   token: localStorage.getItem(LS.token) || null,
   usuario: JSON.parse(localStorage.getItem(LS.usuario) || "null"),
   // Usuario propio: {id, nombre, codigo_publico, estado, es_admin, clave_publica, tiene_foto}
@@ -117,18 +108,10 @@ function mostrarError(id, mensaje) {
 }
 
 function guardarSesion() {
-  localStorage.setItem(LS.servidor, estado.servidor);
   if (estado.token) localStorage.setItem(LS.token, estado.token);
   else localStorage.removeItem(LS.token);
   if (estado.usuario) localStorage.setItem(LS.usuario, JSON.stringify(estado.usuario));
   else localStorage.removeItem(LS.usuario);
-}
-
-/** Normaliza lo tecleado en el campo Servidor: añade esquema y quita "/" final. */
-function normalizarServidor(valor) {
-  let s = (valor || "").trim().replace(/\/+$/, "");
-  if (s && !/^https?:\/\//i.test(s)) s = "http://" + s;
-  return s || SERVIDOR_POR_DEFECTO;
 }
 
 function formatearHora(iso) {
@@ -201,6 +184,34 @@ function invalidarFotoPerfil(usuarioId) {
   if (previa) previa.then((url) => { if (url) URL.revokeObjectURL(url); }).catch(() => {});
 }
 
+/**
+ * Icono de Perfil en el navbar inferior: la foto del usuario en miniatura
+ * circular si tiene una; si no, el emoji normal. Reutiliza la caché de
+ * blob URLs (cargarFotoPerfil). Se llama al entrar, al pintar el perfil
+ * (cubre poner/cambiar/quitar foto) y al cerrar sesión.
+ */
+function pintarIconoPerfilNav() {
+  const icono = $("nav-perfil-icono");
+  if (!icono) return;
+  const usuario = estado.usuario;
+  if (!usuario || !usuario.tiene_foto) {
+    icono.replaceChildren();
+    icono.textContent = "🙂";
+    return;
+  }
+  const id = usuario.id;
+  cargarFotoPerfil(id).then((url) => {
+    // Si la sesión cambió mientras bajaba la foto, no pintar la vieja.
+    if (!estado.usuario || estado.usuario.id !== id || !estado.usuario.tiene_foto) return;
+    if (!url) { icono.replaceChildren(); icono.textContent = "🙂"; return; }
+    const img = document.createElement("img");
+    img.className = "nav-foto";
+    img.alt = "";
+    img.src = url;
+    icono.replaceChildren(img);
+  }).catch(() => {});
+}
+
 // ───────────────────────── REST ─────────────────────────
 
 async function api(ruta, opciones = {}) {
@@ -215,7 +226,7 @@ async function api(ruta, opciones = {}) {
   try {
     resp = await fetch(estado.servidor + ruta, { method: opciones.method || "GET", headers, body });
   } catch {
-    const e = new Error("No se pudo conectar con el servidor (" + estado.servidor + ").");
+    const e = new Error("No se pudo conectar con el servidor.");
     e.esRed = true;
     throw e;
   }
@@ -382,8 +393,6 @@ function ponerModoAuth(modo) {
 
 async function enviarAuth(evento) {
   evento.preventDefault();
-  estado.servidor = normalizarServidor($("auth-servidor").value);
-  $("auth-servidor").value = estado.servidor;
   const nombre = $("auth-nombre").value.trim();
   const clave = $("auth-clave").value;
   const botonEnviar = $("auth-boton");
@@ -422,6 +431,7 @@ function cerrarSesion() {
   estado.miClavePublica = null;
   estado.miHuella = "";
   for (const id of [...cacheFotos.keys()]) invalidarFotoPerfil(id);
+  pintarIconoPerfilNav();
   guardarSesion();
   desconectarWS();
   mostrarVista("auth");
@@ -482,10 +492,8 @@ async function entrarApp() {
   }
 
   cargarRegistroClaves();
-  $("principal-usuario").textContent =
-    estado.usuario.nombre + " · " + estado.usuario.codigo_publico +
-    " · " + estado.servidor.replace(/^https?:\/\//, "");
   $("nav-admin").hidden = !estado.usuario.es_admin;
+  pintarIconoPerfilNav();
   mostrarVista("principal");
   conectarWS();
   cambiarSeccion("chats");
@@ -547,6 +555,7 @@ async function comprobarEstado() {
 
 function pintarPerfil() {
   if (!estado.usuario) return;
+  pintarIconoPerfilNav();
   const avatar = $("perfil-avatar");
   avatar.replaceChildren();
   if (estado.usuario.tiene_foto) {
@@ -566,8 +575,7 @@ function pintarPerfil() {
   $("perfil-huella").textContent = estado.miHuella || "—";
   $("perfil-estado").textContent =
     "Estado: " + estado.usuario.estado +
-    (estado.usuario.es_admin ? " · Administrador 🛡️" : "") +
-    " · Servidor: " + estado.servidor.replace(/^https?:\/\//, "");
+    (estado.usuario.es_admin ? " · Administrador 🛡️" : "");
 }
 
 /**
@@ -2099,7 +2107,6 @@ function limpiarLlamada() {
 // ───────────────────────── Arranque ─────────────────────────
 
 function iniciar() {
-  $("auth-servidor").value = estado.servidor;
   $("tab-login").addEventListener("click", () => ponerModoAuth("login"));
   $("tab-registro").addEventListener("click", () => ponerModoAuth("registro"));
   $("form-auth").addEventListener("submit", enviarAuth);

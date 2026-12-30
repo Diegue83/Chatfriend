@@ -135,6 +135,10 @@ input[type="datetime-local"] { color-scheme: dark; }
 }
 .nav-btn.activa { color: var(--acento); }
 .nav-icono { font-size: 1.3rem; line-height: 1; }
+.nav-icono .nav-foto {
+  width: 26px; height: 26px; border-radius: 50%;
+  object-fit: cover; display: block;
+}
 .nav-btn .insignia {
   position: absolute; top: 0.35em; right: calc(50% - 1.9em);
 }

@@ -25,12 +25,6 @@
 
       <form id="form-auth">
         <label>
-          Servidor
-          <input id="auth-servidor" type="url" inputmode="url" autocomplete="url"
-                 value="https://chatfriend-vkob.onrender.com"
-                 placeholder="https://chatfriend-vkob.onrender.com" required />
-        </label>
-        <label>
           Nombre
           <input id="auth-nombre" type="text" autocomplete="username"
                  placeholder="Tu nombre" required maxlength="40" />
@@ -78,7 +72,6 @@
     <header class="barra">
       <div class="barra-titulo">
         <h2 id="principal-titulo">Chats</h2>
-        <p id="principal-usuario" class="mini"></p>
       </div>
       <div class="barra-acciones">
         <span id="estado-conexion" class="punto" title="Conexión"></span>
@@ -228,8 +221,8 @@
             <button id="btn-compartir-invitacion" class="btn primario ancho" type="button">
               Compartir invitación
             </button>
-            <p class="mini">Comparte el link de descarga de la app junto con
-              el código de invitación y el servidor.</p>
+            <p class="mini">Comparte solo el código de invitación
+              (el APK se comparte por WhatsApp u otro medio).</p>
           </div>
         </div>
 
@@ -256,7 +249,7 @@
         <span id="amigos-insignia" class="insignia" hidden>0</span>
       </button>
       <button class="nav-btn" data-seccion="perfil" type="button">
-        <span class="nav-icono" aria-hidden="true">🙂</span>Perfil
+        <span id="nav-perfil-icono" class="nav-icono" aria-hidden="true">🙂</span>Perfil
       </button>
       <button id="nav-admin" class="nav-btn" data-seccion="admin" type="button" hidden>
         <span class="nav-icono" aria-hidden="true">🛡️</span>Admin
