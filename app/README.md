@@ -62,10 +62,9 @@ npm run android:dev
   la ven amigos aceptados (el servidor responde 404 a quien no lo sea).
 - **Admin** (solo `es_admin`): generar códigos de invitación con botón
   **Compartir invitación** (`navigator.share` si existe; si no, copia al
-  portapapeles un texto con el link de descarga `URL_DESCARGA`, el código
-  y el servidor), aprobar/rechazar pendientes, desactivar/activar
-  usuarios. Nota: el repo es privado, así que `URL_DESCARGA` solo
-  funcionará para invitados si el APK se publica en un lugar accesible.
+  portapapeles un texto solo con el código de invitación; el APK se
+  comparte por WhatsApp u otro medio), aprobar/rechazar pendientes,
+  desactivar/activar usuarios.
 - **Chat E2EE** en DM y grupos: historial y mensajes en vivo por WS con
   reconexión automática (backoff 1s→30s), dedupe por id entre REST y WS.
   Si a un destinatario le falta clave pública, el envío se bloquea avisando
