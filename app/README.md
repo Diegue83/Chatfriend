@@ -31,6 +31,23 @@ npm run android:init   # genera src-tauri/gen/android/
 npm run android:dev
 ```
 
+## APK para compartir (release firmado en GitHub)
+
+El workflow de GitHub Actions compila el APK en **release** (optimizado,
+ligero para compartir por WhatsApp; el debug pesaba 115 MB) y lo firma
+en el propio runner: si existen los secrets `KEYSTORE_BASE64`,
+`KEYSTORE_PASSWORD`, `KEY_ALIAS` y `KEY_PASSWORD` usa esa llave
+persistente; si no, genera una llave desechable en cada corrida.
+
+> **Advertencia:** con la llave desechable cada corrida firma distinto
+> y Android obliga a **desinstalar la app antes** de instalar la
+> versión nueva, borrando los datos locales y la llave privada E2EE
+> del dispositivo (se pierde el historial en ese teléfono). Fija la
+> llave persistente con los 4 secrets para actualizar sin desinstalar;
+> los pasos están en el README raíz, sección «Fijar la llave de firma».
+
+El artefacto se llama `chatfriend-apk-release`.
+
 > WebCrypto (`crypto.subtle`) exige **contexto seguro**: https, localhost o el
 > origen propio de Tauri. Con un servidor `http://` en la red local, el
 > cifrado (y el micrófono) no estarán disponibles en navegador.
