@@ -1,0 +1,21 @@
+[package]
+name = "mensajeria"
+version = "0.1.0"
+description = "Prototipo de mensajería (Tauri 2)"
+authors = ["Diego"]
+edition = "2021"
+
+# La librería es el punto de entrada real: en Android/iOS Tauri carga la
+# cdylib/staticlib, en escritorio el binario de src/main.rs llama a run().
+[lib]
+name = "mensajeria_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
