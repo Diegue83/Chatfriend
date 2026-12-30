@@ -126,6 +126,10 @@ pub struct Usuario {
     pub es_admin: bool,
     /// JWK en JSON como string opaco; `null` si aún no la publica.
     pub clave_publica: Option<String>,
+    /// ¿Tiene foto de perfil? La foto en sí nunca viaja en este JSON:
+    /// se baja aparte en `GET /api/usuarios/{id}/foto` (solo uno mismo
+    /// o amigos aceptados).
+    pub tiene_foto: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -194,7 +198,8 @@ pub struct EventoBase {
 /// Una conversación en la lista propia del usuario (uso interno:
 /// `main.rs` añade `en_linea` en los DM y serializa). En DM, `id` es el
 /// usuario_id del amigo y `codigo` es null; en grupo, `id` es el
-/// sala_id y `codigo_publico` es null.
+/// sala_id. El `codigo_publico` CF del amigo NO viaja aquí: nadie debe
+/// ver el ID de otro si esa persona no se lo compartió.
 #[derive(Clone)]
 pub struct Conversacion {
     /// "dm" | "grupo"
@@ -202,7 +207,8 @@ pub struct Conversacion {
     pub id: i64,
     pub nombre: String,
     pub codigo: Option<String>,
-    pub codigo_publico: Option<String>,
+    /// Solo DM: si el amigo tiene foto de perfil (en grupo, false).
+    pub tiene_foto: bool,
     pub ultimo_mensaje_en: Option<String>,
 }
 
@@ -265,6 +271,7 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
             estado         TEXT NOT NULL DEFAULT 'pendiente',
             es_admin       INTEGER NOT NULL DEFAULT 0,
             clave_publica  TEXT,
+            foto_perfil    BLOB,
             creado_en      TEXT NOT NULL
         );
 
@@ -310,6 +317,14 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
     }
     if !tiene("clave_publica") {
         db.execute_batch("ALTER TABLE usuarios ADD COLUMN clave_publica TEXT")?;
+    }
+    if !tiene("foto_perfil") {
+        // Foto de perfil (JPEG ya reducido por el cliente). Migración
+        // aditiva: las BD existentes ganan la columna en NULL y nadie
+        // pierde su cuenta. OJO: a diferencia de los mensajes, la foto
+        // NO va cifrada E2EE; el servidor la almacena y solo la sirve
+        // al propio usuario y a sus amigos aceptados.
+        db.execute_batch("ALTER TABLE usuarios ADD COLUMN foto_perfil BLOB")?;
     }
     // Rellenos defensivos por si una migración anterior quedó a medias.
     db.execute_batch(
@@ -474,7 +489,8 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
 /// Las consultas que unen con otras tablas deben anteponer el alias a cada
 /// columna conservando este orden (ver `amigos_de`).
 const COLUMNAS_USUARIO: &str =
-    "id, nombre, codigo_publico, estado, es_admin, clave_publica";
+    "id, nombre, codigo_publico, estado, es_admin, clave_publica, \
+     (foto_perfil IS NOT NULL)";
 
 fn usuario_desde_fila(row: &rusqlite::Row<'_>) -> rusqlite::Result<Usuario> {
     Ok(Usuario {
@@ -486,6 +502,7 @@ fn usuario_desde_fila(row: &rusqlite::Row<'_>) -> rusqlite::Result<Usuario> {
         estado: row.get(3)?,
         es_admin: row.get::<_, i64>(4)? != 0,
         clave_publica: row.get(5)?,
+        tiene_foto: row.get::<_, i64>(6)? != 0,
     })
 }
 
@@ -557,7 +574,7 @@ pub fn buscar_credenciales(
              WHERE LOWER(nombre) = LOWER(?1)"
         ),
         params![nombre],
-        |row| Ok((usuario_desde_fila(row)?, row.get::<_, String>(6)?)),
+        |row| Ok((usuario_desde_fila(row)?, row.get::<_, String>(7)?)),
     )
     .optional()
 }
@@ -629,6 +646,48 @@ pub fn actualizar_clave_publica(
     usuario_por_id(db, usuario_id)
 }
 
+/// Guarda (o reemplaza) la foto de perfil: JPEG ya reducido por el
+/// cliente. `main.rs` valida tamaño y cabecera JPEG antes de llamar.
+pub fn guardar_foto_perfil(
+    db: &Connection,
+    usuario_id: i64,
+    foto_jpeg: &[u8],
+) -> DbResult<Option<Usuario>> {
+    let cambios = db.execute(
+        "UPDATE usuarios SET foto_perfil = ?1 WHERE id = ?2",
+        params![foto_jpeg, usuario_id],
+    )?;
+    if cambios == 0 {
+        return Ok(None);
+    }
+    usuario_por_id(db, usuario_id)
+}
+
+/// Quita la foto de perfil (vuelve al avatar de iniciales).
+pub fn borrar_foto_perfil(db: &Connection, usuario_id: i64) -> DbResult<Option<Usuario>> {
+    let cambios = db.execute(
+        "UPDATE usuarios SET foto_perfil = NULL WHERE id = ?1",
+        params![usuario_id],
+    )?;
+    if cambios == 0 {
+        return Ok(None);
+    }
+    usuario_por_id(db, usuario_id)
+}
+
+/// Bytes JPEG de la foto de perfil, si tiene. La autorización (uno mismo
+/// o amigo aceptado) la comprueba `main.rs` antes de servirla.
+pub fn obtener_foto_perfil(db: &Connection, usuario_id: i64) -> DbResult<Option<Vec<u8>>> {
+    let foto: Option<Option<Vec<u8>>> = db
+        .query_row(
+            "SELECT foto_perfil FROM usuarios WHERE id = ?1",
+            params![usuario_id],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()?;
+    Ok(foto.flatten())
+}
+
 /// Promueve a admin+aprobado al usuario con ese nombre (sin distinguir
 /// mayúsculas). Para el arranque con `ADMIN_USUARIO`. Devuelve si existía.
 pub fn promover_admin_por_nombre(db: &Connection, nombre: &str) -> DbResult<bool> {
@@ -661,7 +720,7 @@ pub fn borrar_sesiones_de_usuario(db: &Connection, usuario_id: i64) -> DbResult<
 pub fn usuario_por_token(db: &Connection, token: &str) -> DbResult<Option<Usuario>> {
     db.query_row(
         "SELECT u.id, u.nombre, u.codigo_publico, u.estado, u.es_admin,
-                u.clave_publica
+                u.clave_publica, (u.foto_perfil IS NOT NULL)
            FROM sesiones s
            JOIN usuarios u ON u.id = s.usuario_id
           WHERE s.token = ?1",
@@ -819,7 +878,7 @@ pub fn borrar_amistad_entre(db: &Connection, a: i64, b: i64) -> DbResult<bool> {
 pub fn amigos_de(db: &Connection, usuario_id: i64) -> DbResult<Vec<Usuario>> {
     let mut stmt = db.prepare(
         "SELECT u.id, u.nombre, u.codigo_publico, u.estado, u.es_admin,
-                u.clave_publica
+                u.clave_publica, (u.foto_perfil IS NOT NULL)
            FROM amistades am
            JOIN usuarios u
              ON u.id = CASE WHEN am.solicitante_id = ?1
@@ -855,14 +914,14 @@ fn solicitudes_con_usuario(
     // destinatario. Los dos SQL son fijos: nada de interpolar entrada.
     let sql = if recibidas {
         "SELECT am.id, u.id, u.nombre, u.codigo_publico, u.estado,
-                u.es_admin, u.clave_publica
+                u.es_admin, u.clave_publica, (u.foto_perfil IS NOT NULL)
            FROM amistades am
            JOIN usuarios u ON u.id = am.solicitante_id
           WHERE am.estado = 'pendiente' AND am.destinatario_id = ?1
           ORDER BY am.id ASC"
     } else {
         "SELECT am.id, u.id, u.nombre, u.codigo_publico, u.estado,
-                u.es_admin, u.clave_publica
+                u.es_admin, u.clave_publica, (u.foto_perfil IS NOT NULL)
            FROM amistades am
            JOIN usuarios u ON u.id = am.destinatario_id
           WHERE am.estado = 'pendiente' AND am.solicitante_id = ?1
@@ -879,6 +938,7 @@ fn solicitudes_con_usuario(
                 estado: row.get(4)?,
                 es_admin: row.get::<_, i64>(5)? != 0,
                 clave_publica: row.get(6)?,
+                tiene_foto: row.get::<_, i64>(7)? != 0,
             },
         })
     })?;
@@ -1010,7 +1070,7 @@ pub fn miembros_ids(db: &Connection, sala_id: i64) -> DbResult<Vec<i64>> {
 pub fn miembros(db: &Connection, sala_id: i64) -> DbResult<Vec<Usuario>> {
     let mut stmt = db.prepare(
         "SELECT u.id, u.nombre, u.codigo_publico, u.estado, u.es_admin,
-                u.clave_publica
+                u.clave_publica, (u.foto_perfil IS NOT NULL)
            FROM sala_miembros sm
            JOIN usuarios u ON u.id = sm.usuario_id
           WHERE sm.sala_id = ?1 ORDER BY u.nombre ASC",
@@ -1425,10 +1485,10 @@ pub fn conversaciones_de_usuario(
     usuario_id: i64,
 ) -> DbResult<Vec<Conversacion>> {
     let mut stmt = db.prepare(
-        "SELECT tipo, id, nombre, codigo, codigo_publico, ultimo_mensaje_en
+        "SELECT tipo, id, nombre, codigo, tiene_foto, ultimo_mensaje_en
            FROM (
                SELECT 'dm' AS tipo, u.id AS id, u.nombre AS nombre,
-                      NULL AS codigo, u.codigo_publico AS codigo_publico,
+                      NULL AS codigo, (u.foto_perfil IS NOT NULL) AS tiene_foto,
                       (SELECT MAX(m.creado_en)
                          FROM mensajes m
                          JOIN copias_mensaje c
@@ -1446,7 +1506,7 @@ pub fn conversaciones_de_usuario(
                   AND (am.solicitante_id = ?1 OR am.destinatario_id = ?1)
                UNION ALL
                SELECT 'grupo' AS tipo, s.id AS id, s.nombre AS nombre,
-                      s.codigo AS codigo, NULL AS codigo_publico,
+                      s.codigo AS codigo, 0 AS tiene_foto,
                       (SELECT MAX(m.creado_en)
                          FROM mensajes m
                          JOIN copias_mensaje c
@@ -1467,7 +1527,7 @@ pub fn conversaciones_de_usuario(
             id: row.get(1)?,
             nombre: row.get(2)?,
             codigo: row.get(3)?,
-            codigo_publico: row.get(4)?,
+            tiene_foto: row.get::<_, i64>(4)? != 0,
             ultimo_mensaje_en: row.get(5)?,
         })
     })?;

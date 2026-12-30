@@ -14,6 +14,15 @@
 //!   endpoint y en cada mensaje WebSocket.
 //! - Archivos: blob cifrado opaco en disco, descarga solo con Bearer y
 //!   autorización por copia (no hay URLs públicas).
+//! - Privacidad entre usuarios: nadie ve a otros usuarios sin tener su
+//!   código CF exacto. No hay directorio; las vistas de otros usuarios
+//!   (miembros de sala, amigos, solicitudes, conversaciones, avisos WS)
+//!   usan `UsuarioReducido`, sin `codigo_publico`, `estado` ni
+//!   `es_admin`. El `Usuario` completo solo viaja para uno mismo y en
+//!   el panel del admin. La presencia solo se revela entre amigos.
+//! - Foto de perfil: JPEG reducido por el cliente, guardado en la BD
+//!   SIN cifrar E2EE (a diferencia de los mensajes) y servido solo al
+//!   propio usuario y a sus amigos aceptados.
 //! - WebSocket para difusión personalizada (cada quien recibe SU copia),
 //!   señalización WebRTC (`senal` solo entre amigos), presencia solo
 //!   visible entre amigos y recordatorios de eventos.
@@ -272,7 +281,7 @@ impl AppState {
         let payload = json!({
             "tipo": "amistad",
             "estado": estado,
-            "usuario": de,
+            "usuario": UsuarioReducido::from(de),
         })
         .to_string();
         self.enviar_a_usuario(para_id, &payload);
@@ -353,6 +362,57 @@ struct ClavePublicaEntrada {
     clave_publica: String,
 }
 
+/// Vista de OTRO usuario sin datos que no debe ver quien lo recibe:
+/// sin `codigo_publico` CF (nadie obtiene el ID de otro si esa persona
+/// no se lo compartió), sin `estado` ni `es_admin`. Es lo que devuelven
+/// miembros de sala, amigos, solicitudes y la notificación WS de
+/// amistad. El `Usuario` completo solo viaja para uno mismo
+/// (registro/login/`/api/yo`) y en el panel del admin.
+#[derive(Serialize)]
+struct UsuarioReducido {
+    id: i64,
+    nombre: String,
+    clave_publica: Option<String>,
+    tiene_foto: bool,
+}
+
+impl From<&Usuario> for UsuarioReducido {
+    fn from(u: &Usuario) -> Self {
+        UsuarioReducido {
+            id: u.id,
+            nombre: u.nombre.clone(),
+            clave_publica: u.clave_publica.clone(),
+            tiene_foto: u.tiene_foto,
+        }
+    }
+}
+
+/// Resultado de buscar por CF exacto: incluye el código porque quien
+/// busca ya lo tecleó (la persona se lo compartió). Sin foto: aún no
+/// son amigos, así que no puede verla.
+#[derive(Serialize)]
+struct UsuarioBuscado {
+    id: i64,
+    nombre: String,
+    codigo_publico: String,
+    clave_publica: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FotoPerfilEntrada {
+    /// JPEG en base64 (el cliente reduce a máx. 512px antes de subir).
+    /// `null` o vacío = quitar la foto.
+    #[serde(default)]
+    foto_base64: Option<String>,
+}
+
+/// Solicitud de amistad con la vista reducida del otro usuario.
+#[derive(Serialize)]
+struct SolicitudRespuesta {
+    solicitud_id: i64,
+    usuario: UsuarioReducido,
+}
+
 #[derive(Serialize)]
 struct InvitacionRespuesta {
     codigo: String,
@@ -365,7 +425,7 @@ struct BuscarQuery {
 
 #[derive(Serialize)]
 struct BuscarRespuesta {
-    usuario: Usuario,
+    usuario: UsuarioBuscado,
     /// "ninguna" | "amigos" | "enviada" | "recibida"
     relacion: String,
 }
@@ -382,19 +442,19 @@ struct SolicitarAmistadRespuesta {
     estado: String,
 }
 
-/// `Usuario` + si está en línea (solo se revela entre amigos).
+/// Vista reducida de un amigo + si está en línea (solo entre amigos).
 #[derive(Serialize)]
 struct AmigoConPresencia {
     #[serde(flatten)]
-    usuario: Usuario,
+    usuario: UsuarioReducido,
     en_linea: bool,
 }
 
 #[derive(Serialize)]
 struct AmigosRespuesta {
     amigos: Vec<AmigoConPresencia>,
-    recibidas: Vec<SolicitudConUsuario>,
-    enviadas: Vec<SolicitudConUsuario>,
+    recibidas: Vec<SolicitudRespuesta>,
+    enviadas: Vec<SolicitudRespuesta>,
 }
 
 #[derive(Deserialize)]
@@ -798,6 +858,125 @@ async fn publicar_clave_publica(
     Ok(Json(actualizado))
 }
 
+/// Decodifica base64 estándar (con o sin relleno `=`). Sin crate extra:
+/// solo se usa para la foto de perfil, con límite de tamaño previo.
+fn decodificar_base64(texto: &str) -> Option<Vec<u8>> {
+    fn valor(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let limpio: Vec<u8> = texto.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let sin_relleno: &[u8] = match limpio.iter().position(|b| *b == b'=') {
+        Some(pos) => &limpio[..pos],
+        None => &limpio,
+    };
+    if sin_relleno.len() % 4 == 1 {
+        return None;
+    }
+    let mut salida = Vec::with_capacity(sin_relleno.len() * 3 / 4 + 3);
+    for grupo in sin_relleno.chunks(4) {
+        let mut acumulador: u32 = 0;
+        for (i, b) in grupo.iter().enumerate() {
+            acumulador |= valor(*b)? << (18 - 6 * i);
+        }
+        salida.push((acumulador >> 16) as u8);
+        if grupo.len() > 2 {
+            salida.push((acumulador >> 8) as u8);
+        }
+        if grupo.len() > 3 {
+            salida.push(acumulador as u8);
+        }
+    }
+    Some(salida)
+}
+
+/// Máximo de la foto de perfil ya decodificada: 512 KB (el cliente la
+/// reduce a máx. 512px JPEG, así que sobra; esto solo frena abusos).
+const MAX_FOTO_PERFIL: usize = 512 * 1024;
+
+/// Pone/cambia mi foto de perfil (`foto_base64` JPEG) o la quita
+/// (`null`/vacío). Devuelve mi `Usuario` actualizado.
+///
+/// OJO, honesto: la foto NO va cifrada E2EE como los mensajes. El
+/// servidor la almacena (columna `foto_perfil`) y solo la sirve al
+/// propio usuario y a sus amigos aceptados (ver `obtener_foto`).
+async fn poner_foto_perfil(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Json(entrada): Json<FotoPerfilEntrada>,
+) -> ApiResult<Json<Usuario>> {
+    let foto_base64 = entrada
+        .foto_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let db = state.db();
+    let actualizado = match foto_base64 {
+        None => db::borrar_foto_perfil(&db, usuario.id)?,
+        Some(texto) => {
+            // 512 KB en base64 son ~700 KB de texto; más es abuso.
+            if texto.len() > MAX_FOTO_PERFIL * 4 / 3 + 1024 {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "la foto de perfil es demasiado grande",
+                ));
+            }
+            let bytes = decodificar_base64(texto).ok_or_else(|| {
+                ApiError::bad_request("foto_base64 debe ser base64 válido")
+            })?;
+            if bytes.len() > MAX_FOTO_PERFIL {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "la foto de perfil es demasiado grande",
+                ));
+            }
+            // Solo JPEG (lo que produce el cliente al reducir): cabecera
+            // FF D8 FF. Nada de servir otro tipo disfrazado.
+            if bytes.len() < 3 || bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[2] != 0xFF {
+                return Err(ApiError::bad_request(
+                    "la foto de perfil debe ser un JPEG",
+                ));
+            }
+            db::guardar_foto_perfil(&db, usuario.id, &bytes)?
+        }
+    };
+    let actualizado =
+        actualizado.ok_or_else(|| ApiError::not_found("el usuario no existe"))?;
+    Ok(Json(actualizado))
+}
+
+/// Foto de perfil de un usuario. Solo el propio usuario o un amigo
+/// aceptado; para cualquier otro (o si no tiene foto) es 404, igual que
+/// si no existiera: no se revela quién tiene foto ni quién existe.
+async fn obtener_foto(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(usuario_id): Path<i64>,
+) -> ApiResult<Response> {
+    let foto = {
+        let db = state.db();
+        if usuario_id != usuario.id && !db::son_amigos(&db, usuario.id, usuario_id)? {
+            return Err(ApiError::not_found("la foto no existe"));
+        }
+        db::obtener_foto_perfil(&db, usuario_id)?
+            .ok_or_else(|| ApiError::not_found("la foto no existe"))?
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        foto,
+    )
+        .into_response())
+}
+
 // ---------------------------------------------------------------------------
 // Handlers REST: administración (solo es_admin)
 // ---------------------------------------------------------------------------
@@ -968,7 +1147,12 @@ async fn buscar_usuario(
         Some(_) => "recibida",
     };
     Ok(Json(BuscarRespuesta {
-        usuario: encontrado,
+        usuario: UsuarioBuscado {
+            id: encontrado.id,
+            nombre: encontrado.nombre,
+            codigo_publico: encontrado.codigo_publico,
+            clave_publica: encontrado.clave_publica,
+        },
         relacion: relacion.to_owned(),
     }))
 }
@@ -1034,15 +1218,24 @@ async fn listar_amigos(
         .map(|amigo| {
             let en_linea = state.esta_en_linea(amigo.id);
             AmigoConPresencia {
-                usuario: amigo,
+                usuario: UsuarioReducido::from(&amigo),
                 en_linea,
             }
         })
         .collect();
+    let reducir = |solicitudes: Vec<SolicitudConUsuario>| {
+        solicitudes
+            .into_iter()
+            .map(|s| SolicitudRespuesta {
+                solicitud_id: s.solicitud_id,
+                usuario: UsuarioReducido::from(&s.usuario),
+            })
+            .collect::<Vec<_>>()
+    };
     Ok(Json(AmigosRespuesta {
         amigos,
-        recibidas,
-        enviadas,
+        recibidas: reducir(recibidas),
+        enviadas: reducir(enviadas),
     }))
 }
 
@@ -1156,16 +1349,22 @@ async fn listar_salas(
     Ok(Json(db::salas_de_usuario(&db, usuario.id)?))
 }
 
-/// Miembros de una sala (solo miembros). Incluye la clave pública de
-/// cada uno: el cliente la necesita para cifrar su copia de cada mensaje.
+/// Miembros de una sala (solo miembros), en vista reducida: id, nombre,
+/// clave pública (el cliente la necesita para cifrar la copia de cada
+/// uno) y si tiene foto. SIN `codigo_publico`: compartir grupo con
+/// alguien no debe revelar su ID CF para agregarlo sin que lo comparta.
 async fn miembros_sala(
     State(state): State<AppState>,
     AuthUser(usuario): AuthUser,
     Path(sala_id): Path<i64>,
-) -> ApiResult<Json<Vec<Usuario>>> {
+) -> ApiResult<Json<Vec<UsuarioReducido>>> {
     let db = state.db();
     exigir_miembro(&db, sala_id, usuario.id)?;
-    Ok(Json(db::miembros(&db, sala_id)?))
+    let miembros = db::miembros(&db, sala_id)?
+        .iter()
+        .map(UsuarioReducido::from)
+        .collect();
+    Ok(Json(miembros))
 }
 
 // ---------------------------------------------------------------------------
@@ -1269,7 +1468,9 @@ async fn historial_mensajes_dm(
 /// Una conversación en la lista propia del usuario. En DM, `id` es el
 /// `usuario_id` del amigo, `codigo` es null y `en_linea` dice si está
 /// conectado (solo entre amigos se revela); en grupo, `id` es el
-/// `sala_id`, `codigo_publico` es null y `en_linea` es null.
+/// `sala_id` y `en_linea` es null. El `codigo_publico` CF del amigo no
+/// viaja: no hace falta para chatear y nadie debe ver el ID de otro
+/// sin que se lo comparta.
 #[derive(Serialize)]
 struct ConversacionRespuesta {
     /// "dm" | "grupo"
@@ -1277,7 +1478,7 @@ struct ConversacionRespuesta {
     id: i64,
     nombre: String,
     codigo: Option<String>,
-    codigo_publico: Option<String>,
+    tiene_foto: bool,
     en_linea: Option<bool>,
     ultimo_mensaje_en: Option<String>,
 }
@@ -1307,7 +1508,7 @@ async fn listar_conversaciones(
                 id: conversacion.id,
                 nombre: conversacion.nombre,
                 codigo: conversacion.codigo,
-                codigo_publico: conversacion.codigo_publico,
+                tiene_foto: conversacion.tiene_foto,
                 en_linea,
                 ultimo_mensaje_en: conversacion.ultimo_mensaje_en,
             }
@@ -2086,6 +2287,8 @@ async fn main() {
         .route("/api/login", post(login))
         .route("/api/yo", get(yo))
         .route("/api/clave-publica", post(publicar_clave_publica))
+        .route("/api/foto-perfil", post(poner_foto_perfil))
+        .route("/api/usuarios/{id}/foto", get(obtener_foto))
         .route("/api/admin/invitaciones", post(crear_invitacion))
         .route("/api/admin/usuarios", get(listar_usuarios_admin))
         .route("/api/admin/usuarios/{id}/aprobar", post(aprobar_usuario))
