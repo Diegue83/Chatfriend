@@ -25,6 +25,14 @@ services:
         value: /app/mensajeria.db
       - key: UPLOADS_DIR
         value: /app/uploads
+      # Opcional: nombre de usuario administrador. Quien se registre con
+      # ese nombre entra como admin aprobado (puede invitar/aprobar), y
+      # si ya existe en la BD se promueve a admin en cada arranque.
+      # sync: false = Render te pide el valor al crear el Blueprint y no
+      # lo guarda en el repo; déjalo vacío si no lo necesitas (el primer
+      # usuario registrado ya queda admin automáticamente).
+      - key: ADMIN_USUARIO
+        sync: false
     # Para persistencia real (planes de pago), descomenta el disco y
     # apunta DATABASE_PATH y UPLOADS_DIR dentro de /var/data:
     # disk:

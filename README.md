@@ -1,9 +1,17 @@
 # Mensajería en Rust — prototipo
 
-App sencilla para mensajear con amigos: salas de chat con código de
-invitación, envío y guardado de fotos y videos, llamadas de audio
-(pensadas para seguir hablando mientras juegas) y agenda de eventos
-con recordatorio.
+App sencilla y **privada** para mensajear con amigos: cada persona
+tiene sus propios chats — conversaciones privadas 1 a 1 con amigos
+aceptados y chats grupales — con **cifrado de extremo a extremo**,
+fotos y videos cifrados que solo se ven dentro de la app, llamadas
+de audio (pensadas para seguir hablando mientras juegas) y agenda
+de eventos con recordatorio por conversación.
+
+El acceso es **limitado**: solo entra quien el administrador invite
+con un código de un solo uso o apruebe manualmente. Cada usuario
+tiene un **ID único compartible** (tipo `CF-7K2QX9`) con el que se
+agrega a otros como amigos; sin amistad aceptada no hay mensajes
+privados, llamadas ni presencia en línea.
 
 Es un **prototipo funcional**, no un producto terminado. Lee la
 sección [Limitaciones](#limitaciones-honestas-del-prototipo) antes
@@ -34,11 +42,30 @@ de usarlo con datos que te importen.
   esta app en concreto. Rust sigue siendo el núcleo nativo y el
   frontend es ligero.
 - **Servidor: Rust con axum + WebSocket + SQLite.** Un solo binario,
-  sin servicios externos. Guarda cuentas, salas, historial de
-  mensajes, eventos y los archivos subidos en disco. También hace la
-  **señalización WebRTC** (intercambia offer/answer/ICE entre los
-  teléfonos); el audio viaja directo entre teléfonos (P2P), no pasa
-  por el servidor.
+  sin servicios externos. Guarda cuentas, amistades, grupos,
+  historial **cifrado**, eventos cifrados y los blobs de archivos
+  cifrados en disco. También hace la **señalización WebRTC**
+  (intercambia offer/answer/ICE entre los teléfonos); el audio viaja
+  directo entre teléfonos (P2P), no pasa por el servidor.
+- **Cifrado de extremo a extremo (E2EE).** Cada dispositivo genera
+  su par de claves ECDH P-256 (WebCrypto); la privada nunca sale del
+  teléfono y la pública se registra en el servidor. Cada mensaje,
+  evento y clave de archivo se cifra **por destinatario** (ECDH +
+  HKDF → AES-GCM, IV único por copia): en un grupo se cifra una
+  copia para cada miembro. El servidor solo almacena y reenvía
+  ciphertext; **no puede leer** mensajes, títulos de eventos ni
+  fotos/videos. Sí ve metadatos: quién habla con quién, cuándo,
+  tamaños, nombres de usuario y de grupo, y las claves públicas.
+  Cada amigo muestra su **huella de seguridad** para verificarla en
+  persona, y la app avisa si la clave de un contacto cambia.
+- **Multimedia solo en la app.** Fotos y videos se cifran en el
+  teléfono antes de subir (clave aleatoria por archivo, envuelta
+  para cada destinatario); el servidor guarda el blob cifrado y
+  solo lo entrega con sesión válida a quien tenga copia autorizada.
+  En la app se descifra en memoria y se ve en un visor interno:
+  no hay botón de descargar, guardar en galería ni abrir en otra
+  app. Límite honesto: no se pueden impedir capturas de pantalla
+  ni fotos de la pantalla con otro dispositivo.
 - **Llamadas en segundo plano:** en Android, para que el audio siga
   con la app minimizada mientras juegas, hace falta un *foreground
   service* de tipo micrófono con su notificación. El proyecto deja
@@ -56,7 +83,7 @@ mensajeria-rust/
 │   └── src/
 ├── render.yaml          # Blueprint de Render (Web Service Docker)
 ├── app/                 # app Tauri 2
-│   ├── src/             # frontend vanilla (index.html, styles.css, main.js)
+│   ├── src/             # frontend vanilla (index.html, styles.css, main.js, crypto.js)
 │   ├── src-tauri/       # backend Rust, tauri.conf.json, capabilities
 │   └── android-fuente/  # foreground service Kotlin para llamadas
 └── .github/workflows/
@@ -74,7 +101,9 @@ cargo run --release
 
 Queda escuchando en `http://0.0.0.0:8080`. Variables de entorno
 opcionales: `PORT`, `DATABASE_PATH` (default `mensajeria.db`),
-`UPLOADS_DIR` (default `uploads/`).
+`UPLOADS_DIR` (default `uploads/`) y `ADMIN_USUARIO` (nombre que
+entra como administrador aprobado al registrarse; si no se define,
+el primer usuario registrado es el administrador).
 
 Para probarlo con amigos fuera de tu red necesitas que el servidor
 sea alcanzable: un VPS, o tu máquina con el puerto abierto /
@@ -165,21 +194,30 @@ generado y declara el servicio y permisos en el
 
 ## Cómo se usa
 
-1. Arranca el servidor y comparte su URL con tus amigos.
-2. Cada quien se registra en la app con nombre y clave.
-3. Crea una sala y comparte el **código de invitación**; tus amigos
-   se unen con ese código.
-4. En la sala: chat de texto, adjuntar fotos/videos (quedan guardados
-   en el servidor y se ven en el historial), llamar por audio a quien
-   esté conectado, y crear eventos; el servidor avisa por la app
-   unos 15 minutos antes de que empiece cada evento.
+1. Arranca el servidor y comparte su URL solo con quien tú quieras.
+2. **Regístrate tú primero**: el primer usuario (o el de
+   `ADMIN_USUARIO`) es el administrador. Desde la pestaña Admin
+   generas códigos de invitación de un solo uso para tus amigos, o
+   apruebas a quien se registre sin código (queda «pendiente» hasta
+   que lo apruebes). También puedes desactivar a alguien.
+3. Cada quien comparte su **ID único** (`CF-XXXXXX`, en su Perfil) y
+   se agregan buscándose por ese ID exacto y aceptando la solicitud
+   de amistad. No hay directorio público.
+4. En **Chats** ves tus conversaciones privadas y grupales mezcladas
+   por actividad. Crea grupos y comparte su código de invitación
+   (solo usuarios aprobados pueden unirse).
+5. En cada conversación: chat cifrado, fotos/videos cifrados que
+   solo se ven en la app, llamada de audio con amigos en línea, y
+   agenda de eventos cifrados con recordatorio ~15 minutos antes.
+   Quien entra tarde a un grupo no puede leer los mensajes ni
+   eventos anteriores a su ingreso.
 
 ## Qué falta para producción
 
-- **HTTPS/WSS**: hoy el prototipo habla HTTP/WS plano. En producción
-  pon el servidor detrás de un proxy con TLS (Caddy o nginx con
-  Let's Encrypt) y usa `https://` / `wss://`. Sin esto, claves y
-  mensajes viajan legibles por la red.
+- **HTTPS/WSS**: el contenido ya va cifrado extremo a extremo, pero
+  las contraseñas de login, los tokens de sesión y los metadatos
+  necesitan TLS. En Render ya viene HTTPS incluido; en un VPS pon
+  Caddy o nginx con Let's Encrypt y usa `https://` / `wss://`.
 - **Servidor TURN**: las llamadas usan STUN público de Google, que
   basta en muchas redes, pero entre redes con NAT estricto (datos
   móviles, algunos routers) el audio P2P no conecta. Para llamadas
@@ -198,14 +236,23 @@ generado y declara el servicio y permisos en el
 
 ## Limitaciones honestas del prototipo
 
-- **Seguridad básica**: contraseñas con hash (argon2) y tokens de
-  sesión, pero sin TLS por defecto, sin límite de intentos y sin
-  verificación de identidad más allá del código de invitación.
-  Quien tenga el código entra a la sala.
-- **Sin cifrado extremo a extremo**: el servidor ve los mensajes y
-  archivos (necesario para el historial y los recordatorios). No lo
-  uses para conversaciones sensibles.
-- **Llamadas 1 a 1** dentro de la sala; no hay llamada grupal.
+- **E2EE sin Double Ratchet**: el cifrado es ECDH estático por
+  pareja de dispositivos, sin *forward secrecy* completo tipo
+  Signal. Si alguien roba tu clave privada del dispositivo, puede
+  descifrar tu historial guardado en el servidor. La mejora futura
+  es Double Ratchet con claves efímeras; no está implementada a
+  medias a propósito.
+- **Perder el dispositivo = perder el historial**: la clave privada
+  vive solo en el teléfono (IndexedDB). Sin respaldo ni
+  multi-dispositivo: en un teléfono nuevo generas clave nueva, tus
+  amigos ven el aviso de cambio de clave, y los mensajes anteriores
+  no se pueden descifrar ahí.
+- **Metadatos visibles para el servidor**: cuentas, amistades,
+  grupos, fechas, tamaños y claves públicas. El contenido no.
+- **Sin límite de intentos de login** ni expiración de sesiones
+  todavía; el registro cerrado y la aprobación del admin reducen
+  la superficie, pero no sustituyen eso.
+- **Llamadas 1 a 1** entre amigos; no hay llamada grupal.
 - El **foreground service** de audio en segundo plano está preparado
   (permisos + servicio Kotlin + comandos Rust), pero el último paso
   de conexión se hace sobre el proyecto Android generado; hasta
