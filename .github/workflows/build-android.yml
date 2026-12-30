@@ -1,0 +1,92 @@
+name: Compilar app Android y servidor
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "servidor/**"
+      - ".github/workflows/build-android.yml"
+
+jobs:
+  servidor:
+    name: Servidor (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache de Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: servidor
+
+      - name: Compilar servidor en release
+        working-directory: servidor
+        run: cargo build --release
+
+      - name: Subir binario del servidor
+        uses: actions/upload-artifact@v4
+        with:
+          name: servidor-mensajeria-linux
+          path: servidor/target/release/servidor-mensajeria
+          if-no-files-found: error
+
+  android:
+    name: App Android (APK debug)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Rust con targets de Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Instalar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Instalar Android SDK y NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Instalar NDK y plataformas
+        run: |
+          sdkmanager "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Cache de Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      - name: Instalar Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      # Genera el proyecto Android (gen/android) si aún no está en el repo.
+      # Si ya lo generaste localmente y lo commiteaste, este paso no hace nada.
+      - name: Inicializar proyecto Android de Tauri
+        working-directory: app
+        run: |
+          if [ ! -d src-tauri/gen/android ]; then
+            cargo tauri android init --ci
+          fi
+
+      # APK de depuración: instalable directamente en el teléfono sin firma
+      # de Play Store. Para publicar hace falta un keystore propio y
+      # compilar en release firmado (ver README).
+      - name: Compilar APK (debug)
+        working-directory: app
+        run: cargo tauri android build --debug --apk
+
+      - name: Subir APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: mensajeria-apk-debug
+          path: app/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
