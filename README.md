@@ -203,9 +203,17 @@ generado y declara el servicio y permisos en el
 3. Cada quien comparte su **ID único** (`CF-XXXXXX`, en su Perfil) y
    se agregan buscándose por ese ID exacto y aceptando la solicitud
    de amistad. No hay directorio público.
-4. En **Chats** ves tus conversaciones privadas y grupales mezcladas
-   por actividad. Crea grupos y comparte su código de invitación
-   (solo usuarios aprobados pueden unirse).
+4. La app ya viene apuntando al servidor
+   `https://chatfriend-vkob.onrender.com` (el campo Servidor sigue
+   editable por si cambias de servidor). En **Chats** ves solo tus
+   conversaciones privadas 1 a 1; los grupos viven en su propia
+   pestaña **Grupos**, donde los creas, te unes con código y ves tu
+   lista de grupos (solo usuarios aprobados pueden unirse). Al
+   generar un código de invitación, el botón **Compartir invitación**
+   comparte el link de descarga de la app junto con el código y el
+   servidor. Ojo: el repo es privado, así que el link de descarga
+   (`URL_DESCARGA` en `app/src/main.js`) solo funcionará para tus
+   invitados si publicas el APK en un lugar accesible.
 5. En cada conversación: chat cifrado, fotos/videos cifrados que
    solo se ven en la app, llamada de audio con amigos en línea, y
    agenda de eventos cifrados con recordatorio ~15 minutos antes.
@@ -249,6 +257,17 @@ generado y declara el servicio y permisos en el
   no se pueden descifrar ahí.
 - **Metadatos visibles para el servidor**: cuentas, amistades,
   grupos, fechas, tamaños y claves públicas. El contenido no.
+- **Foto de perfil sin E2EE**: puedes ponerte foto (se reduce a
+  máx. 512px en el teléfono), pero a diferencia de los mensajes
+  **no va cifrada de extremo a extremo**: el servidor la almacena y
+  solo la sirve a ti y a tus amigos aceptados. Sin foto se muestra
+  un avatar con tu inicial.
+- **Nadie ve a otros usuarios sin su código**: no hay directorio ni
+  búsqueda por nombre; las vistas de otros usuarios (miembros de
+  grupo, amigos, solicitudes, conversaciones) no incluyen su ID
+  `CF-XXXXXX`, así que compartir grupo con alguien no revela su ID
+  para agregarlo sin que lo comparta. Solo el admin ve la lista de
+  usuarios en su panel.
 - **Sin límite de intentos de login** ni expiración de sesiones
   todavía; el registro cerrado y la aprobación del admin reducen
   la superficie, pero no sustituyen eso.
