@@ -72,12 +72,13 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Instalar Android SDK y NDK
-        uses: android-actions/setup-android@v3
-
+      # El runner de Ubuntu ya trae el Android SDK. No se usa
+      # android-actions/setup-android porque su sdkmanager busca el
+      # paquete 'tools', que ya no existe, y el paso falla.
       - name: Instalar NDK y plataformas
         run: |
-          sdkmanager "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0"
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
 
       - name: Cache de Cargo
