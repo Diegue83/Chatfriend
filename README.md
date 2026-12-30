@@ -210,10 +210,8 @@ generado y declara el servicio y permisos en el
    pestaña **Grupos**, donde los creas, te unes con código y ves tu
    lista de grupos (solo usuarios aprobados pueden unirse). Al
    generar un código de invitación, el botón **Compartir invitación**
-   comparte el link de descarga de la app junto con el código y el
-   servidor. Ojo: el repo es privado, así que el link de descarga
-   (`URL_DESCARGA` en `app/src/main.js`) solo funcionará para tus
-   invitados si publicas el APK en un lugar accesible.
+   comparte solo el código (el APK se comparte por WhatsApp u otro
+   medio; el servidor ya viene en la app).
 5. En cada conversación: chat cifrado, fotos/videos cifrados que
    solo se ven en la app, llamada de audio con amigos en línea, y
    agenda de eventos cifrados con recordatorio ~15 minutos antes.
