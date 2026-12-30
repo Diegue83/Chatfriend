@@ -2,7 +2,10 @@
 
 Frontend vanilla (`src/`: HTML/CSS/JS sin build step) + backend Rust mínimo
 (`src-tauri/`). Toda la lógica habla directo con el servidor (REST + WebSocket
-+ WebRTC); la URL del servidor se configura en la pantalla de login.
++ WebRTC). La app ya viene apuntando a
+`https://chatfriend-vkob.onrender.com` (`SERVIDOR_POR_DEFECTO` en
+`src/main.js`): el primer uso no exige escribir la URL, aunque el campo
+Servidor de la pantalla de login sigue editable por si cambia.
 
 Chat privado con **acceso limitado** y **cifrado de extremo a extremo (E2EE)**:
 cada persona tiene sus propios chats — conversaciones privadas 1 a 1 entre
@@ -37,19 +40,32 @@ npm run android:dev
 - **Acceso limitado**: registro con código de invitación opcional; sin código
   la cuenta queda `pendiente` (vista de espera con «Comprobar estado») hasta
   que el admin la aprueba. Rechazados/desactivados no entran (403).
-- **Chats** (pestaña principal): lista propia mezclando DM y grupos ordenada
-  por actividad (`GET /api/conversaciones`); crear grupo y unirse con código
-  desde ahí. Un mensaje en vivo de otra conversación reordena la lista y
-  muestra un toast discreto sin contenido.
+- **Chats** (pestaña principal): solo conversaciones privadas 1 a 1 con
+  amigos, ordenadas por actividad (`GET /api/conversaciones`). Un mensaje
+  en vivo de otra conversación reordena la lista y muestra un toast
+  discreto sin contenido.
+- **Grupos** (pestaña propia, separada de Chats): crear grupo, unirse con
+  código y lista de mis grupos. Abrir un grupo lleva a su conversación
+  (chat + agenda + llamadas, igual que antes) y al volver regresas a
+  Grupos.
 - **Amigos por ID único** `CF-XXXXXX`: buscar por ID exacto, solicitar,
   aceptar/rechazar, eliminar, presencia (en línea) y huella de seguridad de
   cada amigo con aviso ⚠ si su clave cambió desde la última vez vista
   (botón para marcarla verificada). Solo amigos pueden DM, llamarse y verse
   en línea; la presencia dentro de un grupo también solo muestra amigos
   (lo filtra el servidor).
-- **Perfil**: nombre, mi ID grande con copiar, mi huella, explicación E2EE.
-- **Admin** (solo `es_admin`): generar códigos de invitación, aprobar/rechazar
-  pendientes, desactivar/activar usuarios.
+- **Perfil**: foto de perfil (elegir imagen; se recorta cuadrada y se
+  reduce a máx. 512px JPEG en el cliente antes de subir; se puede quitar),
+  nombre, mi ID grande con copiar, mi huella, explicación E2EE. La foto se
+  muestra en Perfil, Amigos, Chats, cabecera de la conversación, presencia
+  y junto al autor en grupos, con avatar de iniciales como respaldo. Solo
+  la ven amigos aceptados (el servidor responde 404 a quien no lo sea).
+- **Admin** (solo `es_admin`): generar códigos de invitación con botón
+  **Compartir invitación** (`navigator.share` si existe; si no, copia al
+  portapapeles un texto con el link de descarga `URL_DESCARGA`, el código
+  y el servidor), aprobar/rechazar pendientes, desactivar/activar
+  usuarios. Nota: el repo es privado, así que `URL_DESCARGA` solo
+  funcionará para invitados si el APK se publica en un lugar accesible.
 - **Chat E2EE** en DM y grupos: historial y mensajes en vivo por WS con
   reconexión automática (backoff 1s→30s), dedupe por id entre REST y WS.
   Si a un destinatario le falta clave pública, el envío se bloquea avisando
@@ -113,6 +129,10 @@ npm run android:dev
 - **Metadatos visibles para el servidor**: quién habla con quién, cuándo,
   tamaños de archivo, miembros de grupo, fechas de eventos (necesarias para
   los recordatorios) y presencia. El contenido, no.
+- **La foto de perfil no va cifrada E2EE**: a diferencia de mensajes y
+  archivos, el servidor la almacena en claro (JPEG reducido) y la sirve
+  solo al propio usuario y a sus amigos aceptados. No pongas una foto que
+  no quieras que el servidor pueda ver.
 - **Confianza inicial (TOFU)**: la primera clave que el servidor entrega de un
   amigo se acepta como suya; la protección real es comparar la huella por
   otro canal y marcarla verificada.
