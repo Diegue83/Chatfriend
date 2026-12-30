@@ -46,7 +46,7 @@ jobs:
           if-no-files-found: error
 
   android:
-    name: App Android (APK debug)
+    name: App Android (APK release)
     runs-on: ubuntu-latest
     steps:
       # El repo usa formato de objetos SHA-256: actions/checkout crea el
@@ -98,16 +98,148 @@ jobs:
             cargo tauri android init --ci
           fi
 
-      # APK de depuración: instalable directamente en el teléfono sin firma
-      # de Play Store. Para publicar hace falta un keystore propio y
-      # compilar en release firmado (ver README).
-      - name: Compilar APK (debug)
+      # Firma del APK release.
+      #
+      # Si existen los secrets KEYSTORE_BASE64, KEYSTORE_PASSWORD,
+      # KEY_ALIAS y KEY_PASSWORD se usa esa llave persistente.
+      #
+      # Si no, se genera una llave desechable en el propio runner con
+      # keytool (alias y contraseñas de abajo; no protegen nada, solo
+      # cumplen el requisito de Android de firmar el APK).
+      #
+      # ADVERTENCIA: con la llave desechable, CADA corrida firma con una
+      # llave distinta. Android no permite instalar la nueva versión
+      # encima de la anterior: hay que DESINSTALAR la app antes de
+      # instalar la nueva, y al desinstalar se borran los datos locales,
+      # incluida la llave privada E2EE del dispositivo (se pierde el
+      # historial cifrado en ese teléfono y la huella cambia para los
+      # amigos). Para evitarlo, fija una llave persistente con los
+      # secrets de arriba (pasos en el README raíz).
+      - name: Preparar llave de firma (keystore)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE="$RUNNER_TEMP/chatfriend-release.jks"
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "Usando llave persistente desde secrets."
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+            STORE_PASS="$KEYSTORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+            KEY_PASS="$KEY_PASSWORD"
+          else
+            echo "Sin secrets de firma: generando llave desechable en el runner."
+            echo "AVISO: cada corrida firmará con una llave distinta; para"
+            echo "instalar una versión nueva habrá que desinstalar la anterior"
+            echo "(se borran los datos locales y la llave privada E2EE)."
+            STORE_PASS="chatfriend-release"
+            ALIAS="chatfriend"
+            KEY_PASS="chatfriend-release"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE" \
+              -alias "$ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$STORE_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=Chatfriend, OU=Amigos, O=Chatfriend, L=Dolores Hidalgo, ST=Guanajuato, C=MX"
+          fi
+          # keystore.properties lo lee el build.gradle.kts parcheado abajo.
+          # storeFile va con ruta absoluta para no depender de relativos.
+          cat > app/src-tauri/gen/android/keystore.properties <<EOF
+          storePassword=$STORE_PASS
+          keyPassword=$KEY_PASS
+          keyAlias=$ALIAS
+          storeFile=$KEYSTORE
+          EOF
+          echo "Keystore listo en $KEYSTORE (alias: $ALIAS)"
+
+      # Parchea el build.gradle.kts generado por Tauri para firmar el
+      # buildType release con el keystore anterior. Si algún patrón no
+      # aparece (p. ej. Tauri cambió la plantilla), el paso FALLA con
+      # mensaje claro en vez de compilar un APK sin firmar en silencio.
+      - name: Configurar firma release en Gradle
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, sys
+
+          ruta = pathlib.Path("app/src-tauri/gen/android/app/build.gradle.kts")
+          if not ruta.exists():
+              sys.exit(f"ERROR: no existe {ruta}; ¿corrió 'cargo tauri android init'?")
+          texto = ruta.read_text()
+
+          if "keystore.properties" in texto:
+              print("La firma ya estaba configurada; no se toca nada.")
+              sys.exit(0)
+
+          # 1) Carga de keystore.properties al principio del archivo.
+          # (La plantilla ya importa java.util.Properties; no duplicarlo.)
+          cabecera = "import java.io.FileInputStream\n"
+          if "import java.util.Properties" not in texto:
+              cabecera += "import java.util.Properties\n"
+          cabecera += (
+              "\n"
+              "val keystoreProperties = Properties()\n"
+              'val keystorePropertiesFile = rootProject.file("keystore.properties")\n'
+              "if (keystorePropertiesFile.exists()) {\n"
+              "    keystoreProperties.load(FileInputStream(keystorePropertiesFile))\n"
+              "}\n"
+              "\n"
+          )
+          texto = cabecera + texto
+
+          # 2) signingConfigs dentro del bloque android { ... }.
+          bloque_firma = (
+              "    signingConfigs {\n"
+              '        create("release") {\n'
+              '            keyAlias = keystoreProperties.getProperty("keyAlias")\n'
+              '            keyPassword = keystoreProperties.getProperty("keyPassword")\n'
+              '            storeFile = keystoreProperties.getProperty("storeFile")?.let { file(it) }\n'
+              '            storePassword = keystoreProperties.getProperty("storePassword")\n'
+              "        }\n"
+              "    }\n"
+              "\n"
+          )
+          if "\nandroid {\n" not in texto:
+              sys.exit("ERROR: no se encontró el bloque 'android {' en build.gradle.kts; "
+                       "la plantilla de Tauri cambió, revisa el parche de firma.")
+          texto = texto.replace("\nandroid {\n", "\nandroid {\n" + bloque_firma, 1)
+
+          # 3) Aplicar la firma al buildType release.
+          if 'getByName("release") {' not in texto:
+              sys.exit('ERROR: no se encontró getByName("release") en build.gradle.kts; '
+                       "la plantilla de Tauri cambió, revisa el parche de firma.")
+          texto = texto.replace(
+              'getByName("release") {',
+              'getByName("release") {\n            signingConfig = signingConfigs.getByName("release")',
+              1,
+          )
+
+          # Verificación final antes de escribir.
+          for marca in ("keystore.properties", 'create("release")',
+                        'signingConfig = signingConfigs.getByName("release")'):
+              if marca not in texto:
+                  sys.exit(f"ERROR: el parche de firma no se aplicó (falta: {marca}).")
+          ruta.write_text(texto)
+          print(f"Firma release configurada en {ruta}")
+          PYEOF
+
+      # APK release optimizado y firmado: ligero para compartir por
+      # WhatsApp. Para volver al debug: agregar --debug y quitar los dos
+      # pasos de firma de arriba.
+      - name: Compilar APK (release firmado)
         working-directory: app
-        run: cargo tauri android build --debug --apk
+        run: cargo tauri android build --apk
+
+      - name: Mostrar tamaño del APK
+        run: |
+          echo "APK(s) generado(s) (el debug pesaba 115 MB):"
+          find app/src-tauri/gen/android/app/build/outputs/apk -name "*.apk" -exec ls -lh {} \;
 
       - name: Subir APK
         uses: actions/upload-artifact@v4
         with:
-          name: mensajeria-apk-debug
-          path: app/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          name: chatfriend-apk-release
+          path: app/src-tauri/gen/android/app/build/outputs/apk/**/release/*.apk
           if-no-files-found: error
