@@ -30,7 +30,9 @@ y señalización WebRTC para llamadas solo entre amigos.
 
 Nombres de usuario y de sala, códigos públicos e invitaciones, quién es
 amigo de quién, quién pertenece a qué sala, quién escribió a quién y
-cuándo, fechas/horas de eventos, tamaños de archivo y claves públicas.
+cuándo, fechas/horas de eventos, tamaños de archivo, claves públicas y
+**la foto de perfil** (JPEG sin cifrar E2EE, solo servida al propio
+usuario y a amigos aceptados).
 Es decir: el contenido está cifrado, pero el grafo social y los tiempos
 no. Tenlo en cuenta antes de desplegarlo en un hosting ajeno.
 
@@ -39,6 +41,14 @@ no. Tenlo en cuenta antes de desplegarlo en un hosting ajeno.
 - **Acceso limitado**: solo usuarios `aprobado` usan la API y el WS.
   Un `pendiente` con token válido solo puede consultar `GET /api/yo`.
   `rechazado`/`desactivado` no pueden ni entrar (403 en login).
+- **Privacidad entre usuarios**: nadie ve a otros usuarios sin tener
+  su código CF exacto. No hay directorio ni búsqueda por nombre, y
+  las vistas de otros usuarios (`UsuarioReducido`: miembros de sala,
+  amigos, solicitudes, avisos WS de amistad) no incluyen su
+  `codigo_publico`, `estado` ni `es_admin`; `GET /api/conversaciones`
+  tampoco lleva el CF del amigo. El `Usuario` completo solo viaja
+  para uno mismo y en el panel del admin. La presencia (en línea)
+  solo se revela entre amigos aceptados, también dentro de grupos.
 - **Fan-out exacto**: en cada mensaje/evento/archivo, el conjunto de
   destinatarios de `copias` debe ser exactamente los miembros actuales
   de la sala (autor incluido, con copia para sí mismo) o exactamente
@@ -89,10 +99,17 @@ Escucha en `0.0.0.0:$PORT` (Render inyecta `PORT`; sin esa variable usa
 ## Objetos
 
 ```jsonc
-// Usuario
+// Usuario (completo: solo para uno mismo y en el panel del admin)
 { "id": 1, "nombre": "Diego", "codigo_publico": "CF-7K2QX9",
   "estado": "pendiente" | "aprobado" | "rechazado" | "desactivado",
-  "es_admin": false, "clave_publica": "<JWK JSON como string>" | null }
+  "es_admin": false, "clave_publica": "<JWK JSON como string>" | null,
+  "tiene_foto": false }
+
+// UsuarioReducido (vista de OTROS usuarios: miembros de sala, amigos,
+// solicitudes, avisos WS). Sin codigo_publico —nadie obtiene el ID CF
+// de otro si esa persona no se lo compartió—, sin estado ni es_admin.
+{ "id": 2, "nombre": "Ana", "clave_publica": "<JWK>" | null,
+  "tiene_foto": true }
 
 // Sala (grupo)
 { "id": 1, "nombre": "Familia", "codigo": "ABC234" }
@@ -149,6 +166,15 @@ en español. Salvo el registro (201), las respuestas de éxito son 200.
 - `POST /api/clave-publica {clave_publica}` → mi `Usuario` actualizado.
   Solo aprobados. `clave_publica` es el JWK en JSON como string opaco
   (máx. ~2 KB; se valida que parsea como JSON).
+- `POST /api/foto-perfil {foto_base64}` → mi `Usuario` actualizado.
+  Pone/cambia mi foto de perfil: JPEG en base64 (el cliente la reduce
+  a máx. 512px; el servidor exige cabecera JPEG y máx. 512 KB).
+  `foto_base64: null` o vacío la quita. **La foto NO va cifrada E2EE**
+  como los mensajes: se guarda en la columna `foto_perfil` y solo se
+  sirve al propio usuario y a amigos aceptados.
+- `GET /api/usuarios/{id}/foto` → JPEG de la foto de ese usuario.
+  Solo yo mismo o un amigo aceptado; para cualquier otro, o si no
+  tiene foto, `404` sin revelar si existe. Sin URLs públicas.
 
 ### Admin (solo `es_admin`)
 
@@ -169,18 +195,23 @@ en español. Salvo el registro (201), las respuestas de éxito son 200.
 ### Amigos
 
 - `GET /api/usuarios/buscar?codigo=CF-XXXXXX` →
-  `{usuario, relacion:"ninguna"|"amigos"|"enviada"|"recibida"}`.
+  `{usuario:{id,nombre,codigo_publico,clave_publica},
+    relacion:"ninguna"|"amigos"|"enviada"|"recibida"}`.
   Solo coincidencia exacta del código público, solo usuarios aprobados,
   nunca uno mismo; en cualquier otro caso `404` sin revelar si existe.
-  No hay búsqueda por nombre ni listado de gente.
+  No hay búsqueda por nombre ni listado de gente. El código viaja en la
+  respuesta porque quien busca ya lo tecleó; sin foto (aún no son
+  amigos).
 - `POST /api/amigos/solicitar {codigo_publico}` →
   `{ok:true, estado:"pendiente"|"aceptada"}`. Si el otro ya te había
   solicitado, se acepta automáticamente (`"aceptada"`). Repetir es
   idempotente. Avisa por WS a la otra parte con `{tipo:"amistad",...}`.
 - `GET /api/amigos` →
-  `{amigos:[Usuario + en_linea], recibidas:[{solicitud_id, usuario}],
-    enviadas:[{solicitud_id, usuario}]}`.
-  `en_linea` solo se revela entre amigos aceptados.
+  `{amigos:[UsuarioReducido + en_linea],
+    recibidas:[{solicitud_id, usuario:UsuarioReducido}],
+    enviadas:[{solicitud_id, usuario:UsuarioReducido}]}`.
+  `en_linea` solo se revela entre amigos aceptados. Nadie recibe aquí
+  el `codigo_publico` de otro.
 - `POST /api/amigos/{solicitud_id}/aceptar` → `{ok:true}`. Solo el
   destinatario de la solicitud. Avisa por WS al solicitante.
 - `POST /api/amigos/{solicitud_id}/rechazar` → `{ok:true}`. Solo el
@@ -194,10 +225,10 @@ en español. Salvo el registro (201), las respuestas de éxito son 200.
   ordenada por actividad reciente descendente:
   ```jsonc
   [{ "tipo": "dm",    "id": 2, "nombre": "Ana", "codigo": null,
-     "codigo_publico": "CF-7K2QX9", "en_linea": true,
+     "tiene_foto": true, "en_linea": true,
      "ultimo_mensaje_en": "2026-12-30T20:00:00+00:00" },
    { "tipo": "grupo", "id": 1, "nombre": "Familia", "codigo": "ABC234",
-     "codigo_publico": null, "en_linea": null,
+     "tiene_foto": false, "en_linea": null,
      "ultimo_mensaje_en": null }]
   ```
   En DM, `id` es el `usuario_id` del amigo; en grupo, el `sala_id`.
@@ -213,8 +244,10 @@ en español. Salvo el registro (201), las respuestas de éxito son 200.
   existe. Unirse dos veces no es error. Un miembro nuevo no ve el
   historial anterior a su entrada.
 - `GET /api/salas` → mis salas.
-- `GET /api/salas/{id}/miembros` → `[Usuario]` (solo miembros). Incluye
-  la clave pública de cada uno para cifrarle su copia.
+- `GET /api/salas/{id}/miembros` → `[UsuarioReducido]` (solo miembros).
+  Incluye la clave pública de cada uno para cifrarle su copia, pero
+  **no su `codigo_publico`**: compartir grupo no revela el ID CF de
+  nadie.
 
 ### Mensajes cifrados
 
@@ -311,8 +344,11 @@ Salientes (del servidor):
 Al arrancar, `crear_esquema` detecta con `PRAGMA table_info` una BD del
 prototipo y la adapta:
 
-- `usuarios` gana `codigo_publico`, `estado`, `es_admin` y
-  `clave_publica` si faltan. A cada usuario existente se le genera un
+- `usuarios` gana `codigo_publico`, `estado`, `es_admin`,
+  `clave_publica` y `foto_perfil` (BLOB, foto de perfil) si faltan.
+  La de `foto_perfil` es una migración aditiva compatible con una BD
+  ya en uso (p. ej. la de Render con usuarios registrados): la columna
+  nace en NULL y nadie pierde su cuenta. A cada usuario existente se le genera un
   `codigo_publico` único, quedan como `aprobado` y el primero (menor
   id) queda admin.
 - Las tablas viejas `mensajes`/`eventos` guardaban texto plano: si se
