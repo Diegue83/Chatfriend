@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Mensajería</title>
+  <title>Chatfriend</title>
   <link rel="stylesheet" href="styles.css" />
+  <script src="crypto.js" defer></script>
   <script src="main.js" defer></script>
 </head>
 <body>
@@ -13,8 +14,9 @@
   <section id="vista-auth" class="vista">
     <div class="auth-caja">
       <div class="logo" aria-hidden="true">💬</div>
-      <h1>Mensajería</h1>
-      <p class="subtitulo">Chatea, comparte fotos y videos, llama y agenda con tu sala.</p>
+      <h1>Chatfriend</h1>
+      <p class="subtitulo">Chat privado con cifrado de extremo a extremo:
+        el servidor nunca ve tus mensajes ni tus fotos.</p>
 
       <div class="segmentado" role="tablist">
         <button id="tab-login" class="seg activo" type="button">Iniciar sesión</button>
@@ -37,60 +39,202 @@
           <input id="auth-clave" type="password" autocomplete="current-password"
                  placeholder="••••••••" required />
         </label>
+        <label id="campo-invitacion" hidden>
+          Código de invitación (opcional)
+          <input id="auth-invitacion" type="text" autocomplete="off"
+                 placeholder="Si te invitaron, pégalo aquí" />
+        </label>
+        <p class="nota">
+          🔒 Acceso limitado: sin código de invitación, tu cuenta queda
+          pendiente hasta que el administrador la apruebe.
+        </p>
         <p id="auth-error" class="error" hidden></p>
         <button id="auth-boton" class="btn primario ancho" type="submit">Entrar</button>
       </form>
     </div>
   </section>
 
-  <!-- ══════════ Vista: lista de salas ══════════ -->
-  <section id="vista-salas" class="vista" hidden>
-    <header class="barra">
-      <div>
-        <h2>Mis salas</h2>
-        <p id="salas-usuario" class="mini"></p>
-      </div>
-      <div class="barra-acciones">
-        <span id="estado-conexion" class="punto" title="Conexión"></span>
-        <button id="btn-salir" class="btn fantasma" type="button">Salir</button>
-      </div>
-    </header>
-
-    <div class="contenido">
-      <form id="form-crear-sala" class="tarjeta">
-        <h3>Crear sala</h3>
-        <div class="fila">
-          <input id="crear-sala-nombre" type="text" placeholder="Nombre de la sala"
-                 maxlength="60" required />
-          <button class="btn primario" type="submit">Crear</button>
-        </div>
-        <div id="sala-creada" class="codigo-caja" hidden>
-          <p>Comparte este código para invitar:</p>
-          <div class="fila">
-            <code id="sala-creada-codigo"></code>
-            <button id="btn-copiar-codigo" class="btn" type="button">Copiar</button>
-          </div>
-        </div>
-      </form>
-
-      <form id="form-unirse" class="tarjeta">
-        <h3>Unirse con código</h3>
-        <div class="fila">
-          <input id="unirse-codigo" type="text" placeholder="Código de invitación"
-                 autocomplete="off" required />
-          <button class="btn primario" type="submit">Unirse</button>
-        </div>
-      </form>
-
-      <p id="salas-error" class="error" hidden></p>
-      <ul id="lista-salas" class="lista-salas"></ul>
-      <p id="salas-vacio" class="vacio" hidden>
-        Todavía no estás en ninguna sala. Crea una o únete con un código.
+  <!-- ══════════ Vista: cuenta pendiente de aprobación ══════════ -->
+  <section id="vista-espera" class="vista" hidden>
+    <div class="auth-caja centrado">
+      <div class="logo" aria-hidden="true">⏳</div>
+      <h1>Cuenta pendiente</h1>
+      <p class="subtitulo">
+        Hola, <strong id="espera-nombre"></strong>. Tu cuenta
+        (<code id="espera-codigo"></code>) todavía no está aprobada.
+        El administrador tiene que aprobarla antes de que puedas chatear.
       </p>
+      <p id="espera-error" class="error" hidden></p>
+      <button id="btn-comprobar-estado" class="btn primario ancho" type="button">
+        Comprobar estado
+      </button>
+      <button id="btn-salir-espera" class="btn fantasma ancho" type="button">Salir</button>
     </div>
   </section>
 
-  <!-- ══════════ Vista: sala (chat / agenda / llamadas) ══════════ -->
+  <!-- ══════════ Vista principal: Chats | Amigos | Perfil | Admin ══════════ -->
+  <section id="vista-principal" class="vista" hidden>
+    <header class="barra">
+      <div class="barra-titulo">
+        <h2 id="principal-titulo">Chats</h2>
+        <p id="principal-usuario" class="mini"></p>
+      </div>
+      <div class="barra-acciones">
+        <span id="estado-conexion" class="punto" title="Conexión"></span>
+      </div>
+    </header>
+
+    <!-- Panel: Chats (DM con amigos + grupos, por actividad) -->
+    <div id="panel-chats" class="panel-principal">
+      <div class="contenido">
+        <form id="form-crear-grupo" class="tarjeta">
+          <h3>Crear grupo</h3>
+          <div class="fila">
+            <input id="crear-grupo-nombre" type="text" placeholder="Nombre del grupo"
+                   maxlength="60" required />
+            <button class="btn primario" type="submit">Crear</button>
+          </div>
+          <div id="grupo-creado" class="codigo-caja" hidden>
+            <p>Comparte este código para invitar al grupo:</p>
+            <div class="fila">
+              <code id="grupo-creado-codigo"></code>
+              <button id="btn-copiar-codigo-grupo" class="btn" type="button">Copiar</button>
+            </div>
+          </div>
+        </form>
+
+        <form id="form-unirse-grupo" class="tarjeta">
+          <h3>Unirse a un grupo con código</h3>
+          <div class="fila">
+            <input id="unirse-grupo-codigo" type="text" placeholder="Código del grupo"
+                   autocomplete="off" required />
+            <button class="btn primario" type="submit">Unirse</button>
+          </div>
+        </form>
+
+        <p id="chats-error" class="error" hidden></p>
+        <ul id="lista-conversaciones" class="lista-conversaciones"></ul>
+        <p id="chats-vacio" class="vacio" hidden>
+          Todavía no tienes chats. Agrega amigos por su ID, crea un grupo
+          o únete a uno con código.
+        </p>
+      </div>
+    </div>
+
+    <!-- Panel: Amigos -->
+    <div id="panel-amigos" class="panel-principal" hidden>
+      <div class="contenido">
+        <form id="form-buscar-amigo" class="tarjeta">
+          <h3>Agregar por ID</h3>
+          <p class="mini">Pídele a tu amigo su ID (está en su Perfil) y búscalo aquí.
+            Solo los amigos pueden escribirse, llamarse y verse en línea.</p>
+          <div class="fila">
+            <input id="buscar-codigo" type="text" placeholder="CF-XXXXXX"
+                   autocomplete="off" autocapitalize="characters" required />
+            <button class="btn primario" type="submit">Buscar</button>
+          </div>
+          <p id="buscar-error" class="error" hidden></p>
+          <div id="buscar-resultado" hidden></div>
+        </form>
+
+        <div id="bloque-recibidas" hidden>
+          <h3 class="seccion">Solicitudes recibidas</h3>
+          <ul id="lista-recibidas" class="lista-personas"></ul>
+        </div>
+
+        <div id="bloque-enviadas" hidden>
+          <h3 class="seccion">Solicitudes enviadas</h3>
+          <ul id="lista-enviadas" class="lista-personas"></ul>
+        </div>
+
+        <h3 class="seccion">Mis amigos</h3>
+        <ul id="lista-amigos" class="lista-personas"></ul>
+        <p id="amigos-vacio" class="vacio" hidden>
+          Todavía no tienes amigos. Comparte tu ID (en Perfil) o busca el de alguien.
+        </p>
+      </div>
+    </div>
+
+    <!-- Panel: Perfil -->
+    <div id="panel-perfil" class="panel-principal" hidden>
+      <div class="contenido">
+        <div class="tarjeta centrado">
+          <div class="avatar-grande sin-pulso" aria-hidden="true">🙂</div>
+          <h3 id="perfil-nombre"></h3>
+          <p class="mini">Tu ID para que te agreguen como amigo:</p>
+          <div class="id-grande" id="perfil-id"></div>
+          <button id="btn-copiar-id" class="btn primario" type="button">Copiar mi ID</button>
+          <p id="perfil-estado" class="mini"></p>
+        </div>
+
+        <div class="tarjeta">
+          <h3>🔒 Tu huella de seguridad</h3>
+          <p class="huella" id="perfil-huella"></p>
+          <p class="mini">
+            Tus mensajes y archivos se cifran en este dispositivo y solo se
+            descifran en el dispositivo de quien los recibe: el servidor nunca
+            ve el texto ni las fotos, solo copias cifradas. La huella identifica
+            la clave de este dispositivo; compárala con la que tus amigos ven
+            de ti para confirmar que nadie se interpuso.
+          </p>
+          <p class="mini">
+            Ojo: tu clave vive solo en este dispositivo. Si lo pierdes o cambias
+            de teléfono, el historial anterior no se podrá descifrar.
+          </p>
+        </div>
+
+        <button id="btn-salir" class="btn peligro ancho" type="button">Cerrar sesión</button>
+      </div>
+    </div>
+
+    <!-- Panel: Admin (solo es_admin) -->
+    <div id="panel-admin" class="panel-principal" hidden>
+      <div class="contenido">
+        <div class="tarjeta">
+          <h3>Códigos de invitación</h3>
+          <p class="mini">Quien se registre con un código entra aprobado al instante;
+            sin código, queda pendiente de tu aprobación.</p>
+          <button id="btn-generar-invitacion" class="btn primario ancho" type="button">
+            Generar código de invitación
+          </button>
+          <div id="invitacion-creada" class="codigo-caja" hidden>
+            <p>Comparte este código con quien quieras invitar:</p>
+            <div class="fila">
+              <code id="invitacion-codigo"></code>
+              <button id="btn-copiar-invitacion" class="btn" type="button">Copiar</button>
+            </div>
+          </div>
+        </div>
+
+        <p id="admin-error" class="error" hidden></p>
+
+        <h3 class="seccion">Pendientes de aprobación</h3>
+        <ul id="lista-pendientes" class="lista-personas"></ul>
+        <p id="pendientes-vacio" class="vacio" hidden>No hay cuentas pendientes. 🎉</p>
+
+        <h3 class="seccion">Todos los usuarios</h3>
+        <ul id="lista-usuarios" class="lista-personas"></ul>
+      </div>
+    </div>
+
+    <nav class="nav-principal" aria-label="Secciones">
+      <button class="nav-btn activa" data-seccion="chats" type="button">
+        <span class="nav-icono" aria-hidden="true">💬</span>Chats
+      </button>
+      <button class="nav-btn" data-seccion="amigos" type="button">
+        <span class="nav-icono" aria-hidden="true">👥</span>Amigos
+        <span id="amigos-insignia" class="insignia" hidden>0</span>
+      </button>
+      <button class="nav-btn" data-seccion="perfil" type="button">
+        <span class="nav-icono" aria-hidden="true">🙂</span>Perfil
+      </button>
+      <button id="nav-admin" class="nav-btn" data-seccion="admin" type="button" hidden>
+        <span class="nav-icono" aria-hidden="true">🛡️</span>Admin
+      </button>
+    </nav>
+  </section>
+
+  <!-- ══════════ Vista: conversación (sala o DM) ══════════ -->
   <section id="vista-sala" class="vista" hidden>
     <header class="barra">
       <button id="btn-volver" class="btn fantasma icono" type="button" aria-label="Volver">←</button>
@@ -98,33 +242,36 @@
         <h2 id="sala-nombre"></h2>
         <p id="sala-meta" class="mini"></p>
       </div>
+      <button id="btn-llamar-dm" class="btn fantasma icono" type="button"
+              aria-label="Llamar" hidden>📞</button>
       <button id="btn-copiar-codigo-sala" class="btn fantasma" type="button">Código</button>
     </header>
 
-    <nav class="pestanas">
+    <nav id="pestanas-sala" class="pestanas">
       <button class="pestana activa" data-panel="chat" type="button">Chat</button>
       <button class="pestana" data-panel="agenda" type="button">Agenda</button>
-      <button class="pestana" data-panel="llamadas" type="button">
+      <button id="pestana-llamadas" class="pestana" data-panel="llamadas" type="button">
         Llamar <span id="presencia-cuenta" class="insignia" hidden>0</span>
       </button>
     </nav>
 
     <!-- Panel chat -->
     <div id="panel-chat" class="panel">
+      <p class="nota-cifrado">🔒 Cifrado de extremo a extremo: el servidor no puede leer esto.</p>
       <div id="mensajes" class="mensajes"></div>
       <form id="form-mensaje" class="composer">
-        <label class="btn icono adjuntar" title="Adjuntar foto o video">
+        <label class="btn icono adjuntar" title="Adjuntar foto o video (se cifra antes de subir)">
           📎
           <input id="input-archivo" type="file" accept="image/*,video/*" hidden />
         </label>
         <input id="input-texto" type="text" placeholder="Escribe un mensaje…"
                autocomplete="off" maxlength="2000" />
-        <button class="btn primario icono" type="submit" aria-label="Enviar">➤</button>
+        <button id="btn-enviar" class="btn primario icono" type="submit" aria-label="Enviar">➤</button>
       </form>
-      <p id="subiendo" class="mini subiendo" hidden>Subiendo archivo…</p>
+      <p id="subiendo" class="mini subiendo" hidden>🔒 Cifrando y subiendo archivo…</p>
     </div>
 
-    <!-- Panel agenda -->
+    <!-- Panel agenda (grupos y DM) -->
     <div id="panel-agenda" class="panel" hidden>
       <div class="contenido">
         <form id="form-evento" class="tarjeta">
@@ -142,25 +289,41 @@
             <input id="evento-fecha" type="datetime-local" required />
           </label>
           <button class="btn primario ancho" type="submit">Agendar</button>
+          <p class="nota">🔒 Título y descripción viajan cifrados; el servidor solo
+            conoce la fecha para poder avisar.</p>
         </form>
         <h3 class="seccion">Próximos eventos</h3>
         <ul id="lista-eventos" class="lista-eventos"></ul>
-        <p id="eventos-vacio" class="vacio" hidden>No hay eventos en esta sala.</p>
+        <p id="eventos-vacio" class="vacio" hidden>No hay eventos en esta conversación.</p>
       </div>
     </div>
 
-    <!-- Panel llamadas / presencia -->
+    <!-- Panel llamadas / presencia (solo grupos; el servidor solo muestra amigos) -->
     <div id="panel-llamadas" class="panel" hidden>
       <div class="contenido">
-        <p class="mini">Personas conectadas ahora en esta sala. Toca «Llamar» para
+        <p class="mini">Amigos conectados ahora en este grupo. Toca «Llamar» para
           una llamada de audio 1 a 1.</p>
         <ul id="lista-presencia" class="lista-presencia"></ul>
         <p id="presencia-vacio" class="vacio" hidden>
-          Nadie más está conectado en este momento.
+          Ningún amigo está conectado en este momento.
         </p>
       </div>
     </div>
   </section>
+
+  <!-- ══════════ Visor interno de foto/video cifrado ══════════ -->
+  <div id="visor" class="visor" hidden>
+    <header class="visor-barra">
+      <span id="visor-titulo" class="mini"></span>
+      <button id="btn-cerrar-visor" class="btn fantasma icono" type="button"
+              aria-label="Cerrar">✕</button>
+    </header>
+    <div id="visor-media" class="visor-media"></div>
+    <p class="visor-nota">
+      🔒 Solo visible dentro de la app: no se descarga ni se guarda en tu galería.
+      (Ninguna app puede impedir una captura de pantalla.)
+    </p>
+  </div>
 
   <!-- ══════════ Llamada entrante ══════════ -->
   <div id="modal-entrante" class="modal" hidden>

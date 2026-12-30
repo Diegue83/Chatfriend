@@ -1,17 +1,43 @@
 "use strict";
 /*
- * Mensajería — frontend vanilla (sin frameworks ni build step).
+ * Chatfriend — frontend vanilla (sin frameworks ni build step).
  *
- * Habla directo con el servidor:
- *   REST  POST /api/registro | /api/login          {nombre, clave}
- *         POST /api/salas {nombre} · POST /api/salas/unirse {codigo}
- *         GET  /api/salas
- *         GET  /api/salas/{id}/mensajes
- *         POST /api/salas/{id}/archivos  (multipart, campo "archivo")
- *         GET|POST /api/salas/{id}/eventos · DELETE /api/eventos/{id}
- *   WS    ws(s)://<servidor>/ws?token=<token>
- *         → {tipo:"mensaje"|"senal"|"entrar_sala", ...}
- *         ← {tipo:"mensaje"|"senal"|"presencia"|"evento"|"recordatorio", ...}
+ * Acceso limitado (invitación o aprobación del admin), amigos por ID
+ * CF-XXXXXX, chats privados 1 a 1 y grupos, todo con cifrado de extremo a
+ * extremo (ver crypto.js): el servidor solo guarda copias cifradas por
+ * destinatario y nunca ve texto plano ni archivos en claro. La multimedia
+ * se descifra en memoria y solo se ve en el visor interno: no hay descarga,
+ * ni abrir fuera, ni guardar en galería.
+ *
+ * Contrato con el servidor:
+ *   Auth    POST /api/registro {nombre, clave, codigo_invitacion?}
+ *           POST /api/login {nombre, clave} · GET /api/yo
+ *           POST /api/clave-publica {clave_publica}
+ *   Admin   POST /api/admin/invitaciones · GET /api/admin/usuarios
+ *           POST /api/admin/usuarios/{id}/aprobar|rechazar|desactivar|activar
+ *   Amigos  GET /api/usuarios/buscar?codigo=CF-XXXXXX
+ *           POST /api/amigos/solicitar {codigo_publico} · GET /api/amigos
+ *           POST /api/amigos/{solicitud_id}/aceptar|rechazar
+ *           DELETE /api/amigos/{usuario_id}
+ *   Chats   GET /api/conversaciones (DM + grupos, por actividad)
+ *           POST /api/salas {nombre} · POST /api/salas/unirse {codigo}
+ *           GET /api/salas/{id}/miembros
+ *   Mens.   GET|POST /api/salas/{id}/mensajes · GET|POST /api/dm/{id}/mensajes
+ *           POST {copias:[{destinatario_id, iv, ciphertext}]}
+ *   Arch.   POST /api/salas/{id}/archivos · POST /api/dm/{id}/archivos
+ *           (multipart: "archivo" = blob cifrado, "copias" = JSON)
+ *           GET /api/archivos/{id} (Bearer) -> blob cifrado
+ *   Eventos GET|POST /api/salas/{id}/eventos · GET|POST /api/dm/{id}/eventos
+ *           POST {fecha_hora, copias} · DELETE /api/eventos/{id}
+ *   WS      /ws?token=  → {tipo:"entrar_sala",sala_id} {tipo:"senal",para,sala_id,datos}
+ *           ← mensaje | presencia | senal | evento | recordatorio |
+ *             amistad | presencia_amigos | error
+ *
+ * Plaintexts (JSON, siempre cifrados): texto {texto};
+ * archivo {tipo:"archivo", mime, nombre, claveArchivoB64, ivArchivoB64};
+ * evento {titulo, descripcion}.
+ * Contextos AAD: "sala:{id}", "dm:{min}:{max}",
+ * "evento:sala:{id}", "evento:dm:{min}:{max}".
  *
  * La única parte nativa es el puente de llamada en segundo plano
  * (start_call_service / stop_call_service en src-tauri/src/lib.rs).
@@ -19,21 +45,35 @@
 
 // ───────────────────────── Estado ─────────────────────────
 
-const LS = { servidor: "mensajeria.servidor", token: "mensajeria.token", usuario: "mensajeria.usuario" };
+const LS = {
+  servidor: "mensajeria.servidor",
+  token: "mensajeria.token",
+  usuario: "mensajeria.usuario",
+};
 
 const estado = {
   servidor: localStorage.getItem(LS.servidor) || "http://localhost:8080",
   token: localStorage.getItem(LS.token) || null,
-  usuario: JSON.parse(localStorage.getItem(LS.usuario) || "null"), // {id, nombre}
-  salas: [],
-  salaActual: null,        // {id, nombre, codigo}
-  mensajesVistos: new Set(), // ids ya pintados (dedupe REST vs WS vs subida)
-  eventos: [],
-  presencia: [],           // [{id, nombre}] de la sala actual
+  usuario: JSON.parse(localStorage.getItem(LS.usuario) || "null"),
+  // Usuario: {id, nombre, codigo_publico, estado, es_admin, clave_publica}
+  miClavePublica: null,   // JWK string de este dispositivo
+  miHuella: "",
+  seccion: "chats",       // chats | amigos | perfil | admin
+  conversaciones: [],     // [{tipo:"dm"|"grupo", id, nombre, codigo, codigo_publico, en_linea, ultimo_mensaje_en}]
+  amigosDatos: { amigos: [], recibidas: [], enviadas: [] },
+  usuariosAdmin: [],
+  conversacion: null,     // {modo:"sala", sala, miembros} | {modo:"dm", amigo}
+  mensajesVistos: new Set(),
+  colaPintado: Promise.resolve(),
+  eventos: [],            // eventos de la conversación abierta (ya descifrados al pintar)
+  presencia: [],          // [{id, nombre}] amigos en línea en el grupo abierto
+  registroClaves: {},     // usuarioId -> {huellaActual, claveActual, claves[], verificada, cambioSinVerificar}
+  ultimoBuscado: null,    // {usuario, relacion}
   ws: null,
   wsReintentoMs: 1000,
   wsCierreManual: false,
-  modoAuth: "login",       // "login" | "registro"
+  modoAuth: "login",      // "login" | "registro"
+  visorUrl: null,         // blob URL del visor (se revoca al cerrar)
 };
 
 const $ = (id) => document.getElementById(id);
@@ -72,13 +112,6 @@ function normalizarServidor(valor) {
   return s || "http://localhost:8080";
 }
 
-/** URL absoluta para un archivo_url relativo tipo "/archivos/xxx". */
-function urlArchivo(archivoUrl) {
-  if (!archivoUrl) return "";
-  if (/^https?:\/\//i.test(archivoUrl)) return archivoUrl;
-  return estado.servidor + (archivoUrl.startsWith("/") ? archivoUrl : "/" + archivoUrl);
-}
-
 function formatearHora(iso) {
   const f = new Date(iso);
   if (isNaN(f)) return "";
@@ -86,6 +119,26 @@ function formatearHora(iso) {
   const mismoDia = f.toDateString() === hoy.toDateString();
   const hora = f.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" });
   return mismoDia ? hora : f.toLocaleDateString("es-MX", { day: "numeric", month: "short" }) + " " + hora;
+}
+
+async function copiarTexto(texto, etiqueta) {
+  try {
+    await navigator.clipboard.writeText(texto);
+    toast((etiqueta || "Copiado") + ": " + texto);
+  } catch {
+    toast((etiqueta || "Código") + ": " + texto); // sin portapapeles: al menos se ve
+  }
+}
+
+function boton(texto, clase, alPulsar) {
+  const b = el("button", "btn " + (clase || ""), texto);
+  b.type = "button";
+  b.addEventListener("click", alPulsar);
+  return b;
+}
+
+function avatarDe(nombre) {
+  return el("div", "sala-avatar", (nombre || "?").trim().charAt(0).toUpperCase());
 }
 
 // ───────────────────────── REST ─────────────────────────
@@ -102,23 +155,157 @@ async function api(ruta, opciones = {}) {
   try {
     resp = await fetch(estado.servidor + ruta, { method: opciones.method || "GET", headers, body });
   } catch {
-    throw new Error("No se pudo conectar con el servidor (" + estado.servidor + ").");
+    const e = new Error("No se pudo conectar con el servidor (" + estado.servidor + ").");
+    e.esRed = true;
+    throw e;
   }
   if (resp.status === 401 && estado.token) {
     cerrarSesion();
-    throw new Error("Tu sesión expiró. Inicia sesión de nuevo.");
+    const e = new Error("Tu sesión expiró. Inicia sesión de nuevo.");
+    e.status = 401;
+    throw e;
   }
   const datos = await resp.json().catch(() => null);
   if (!resp.ok) {
-    throw new Error((datos && (datos.error || datos.mensaje)) || ("Error " + resp.status));
+    const e = new Error((datos && (datos.error || datos.mensaje)) || ("Error " + resp.status));
+    e.status = resp.status;
+    throw e;
   }
   return datos;
+}
+
+/** Baja un blob cifrado (GET /api/archivos/{id}) con el token. */
+async function bajarArchivoCifrado(archivoId) {
+  let resp;
+  try {
+    resp = await fetch(estado.servidor + "/api/archivos/" + archivoId, {
+      headers: { Authorization: "Bearer " + estado.token },
+    });
+  } catch {
+    throw new Error("No se pudo conectar con el servidor.");
+  }
+  if (!resp.ok) throw new Error("No se pudo bajar el archivo (error " + resp.status + ").");
+  return resp.arrayBuffer();
+}
+
+// ───────────────── Claves conocidas y huellas ─────────────────
+// Guardamos, por servidor+usuario, la huella vista de cada persona y sus
+// claves públicas conocidas. Sirve para dos cosas: avisar si la clave de un
+// amigo CAMBIÓ desde la última vez (posible suplantación o cambio de
+// teléfono) y poder descifrar mensajes viejos de quien ya no está en el
+// grupo o cambió de clave.
+
+function claveLSRegistro() {
+  return "chatfriend.huellas." + estado.servidor + "." +
+    (estado.usuario ? estado.usuario.id : "?");
+}
+
+function cargarRegistroClaves() {
+  try {
+    estado.registroClaves = JSON.parse(localStorage.getItem(claveLSRegistro()) || "{}");
+  } catch {
+    estado.registroClaves = {};
+  }
+}
+
+function guardarRegistroClaves() {
+  try {
+    localStorage.setItem(claveLSRegistro(), JSON.stringify(estado.registroClaves));
+  } catch { /* sin almacenamiento: las huellas viven solo esta sesión */ }
+}
+
+/**
+ * Registra la clave pública vista de un usuario. Si es distinta de la
+ * anterior, marca cambioSinVerificar (la UI muestra ⚠ hasta verificar).
+ */
+async function registrarClaveVista(usuario) {
+  if (!usuario || !usuario.clave_publica || !estado.usuario) return;
+  if (usuario.id === estado.usuario.id) return;
+  let huella;
+  try {
+    huella = await Cripto.huellaDeClavePublica(usuario.clave_publica);
+  } catch {
+    return; // clave malformada: no registrar nada
+  }
+  const previo = estado.registroClaves[usuario.id];
+  if (!previo) {
+    estado.registroClaves[usuario.id] = {
+      huellaActual: huella,
+      claveActual: usuario.clave_publica,
+      claves: [usuario.clave_publica],
+      verificada: false,
+      cambioSinVerificar: false,
+    };
+  } else if (previo.huellaActual !== huella) {
+    previo.huellaActual = huella;
+    previo.claveActual = usuario.clave_publica;
+    if (!previo.claves.includes(usuario.clave_publica)) {
+      previo.claves.push(usuario.clave_publica);
+    }
+    previo.verificada = false;
+    previo.cambioSinVerificar = true;
+  } else if (!previo.claves.includes(usuario.clave_publica)) {
+    previo.claves.push(usuario.clave_publica);
+  }
+  guardarRegistroClaves();
+}
+
+async function registrarClavesVistas(usuarios) {
+  for (const u of usuarios || []) await registrarClaveVista(u);
+}
+
+/** Claves públicas conocidas de un autor, la actual primero. */
+function clavesConocidasDe(usuarioId) {
+  const registro = estado.registroClaves[usuarioId];
+  if (!registro) return [];
+  const resto = registro.claves.filter((c) => c !== registro.claveActual);
+  return [registro.claveActual, ...resto];
+}
+
+function marcarHuellaVerificada(usuarioId, nombre) {
+  const registro = estado.registroClaves[usuarioId];
+  if (!registro) return;
+  registro.verificada = true;
+  registro.cambioSinVerificar = false;
+  guardarRegistroClaves();
+  toast("Huella de " + nombre + " marcada como verificada. ✓");
+  pintarAmigos();
+}
+
+/** ¿Dos JWK públicos representan la misma clave? (compara x/y) */
+function mismaClave(jwkA, jwkB) {
+  if (!jwkA || !jwkB) return false;
+  try {
+    const a = JSON.parse(jwkA);
+    const b = JSON.parse(jwkB);
+    return a.x === b.x && a.y === b.y;
+  } catch {
+    return jwkA === jwkB;
+  }
 }
 
 // ───────────────────────── Vistas ─────────────────────────
 
 function mostrarVista(nombre) {
-  for (const v of ["auth", "salas", "sala"]) $("vista-" + v).hidden = v !== nombre;
+  for (const v of ["auth", "espera", "principal", "sala"]) {
+    $("vista-" + v).hidden = v !== nombre;
+  }
+}
+
+const TITULOS_SECCION = { chats: "Chats", amigos: "Amigos", perfil: "Perfil", admin: "Admin" };
+
+function cambiarSeccion(seccion) {
+  estado.seccion = seccion;
+  for (const s of ["chats", "amigos", "perfil", "admin"]) {
+    $("panel-" + s).hidden = s !== seccion;
+  }
+  document.querySelectorAll(".nav-btn").forEach((b) =>
+    b.classList.toggle("activa", b.dataset.seccion === seccion));
+  $("principal-titulo").textContent = TITULOS_SECCION[seccion];
+  if (seccion === "chats") cargarConversaciones();
+  if (seccion === "amigos") cargarAmigos();
+  if (seccion === "perfil") pintarPerfil();
+  if (seccion === "admin") cargarAdmin();
 }
 
 // ───────────────────────── Auth ─────────────────────────
@@ -129,6 +316,7 @@ function ponerModoAuth(modo) {
   $("tab-registro").classList.toggle("activo", modo === "registro");
   $("auth-boton").textContent = modo === "login" ? "Entrar" : "Crear cuenta";
   $("auth-clave").autocomplete = modo === "login" ? "current-password" : "new-password";
+  $("campo-invitacion").hidden = modo !== "registro";
   mostrarError("auth-error", "");
 }
 
@@ -138,12 +326,20 @@ async function enviarAuth(evento) {
   $("auth-servidor").value = estado.servidor;
   const nombre = $("auth-nombre").value.trim();
   const clave = $("auth-clave").value;
-  const boton = $("auth-boton");
-  boton.disabled = true;
+  const botonEnviar = $("auth-boton");
+  botonEnviar.disabled = true;
   mostrarError("auth-error", "");
+  // Sin token viejo en la petición de login/registro.
+  estado.token = null;
+  estado.usuario = null;
   try {
     const ruta = estado.modoAuth === "login" ? "/api/login" : "/api/registro";
-    const datos = await api(ruta, { method: "POST", body: { nombre, clave } });
+    const cuerpo = { nombre, clave };
+    if (estado.modoAuth === "registro") {
+      const invitacion = $("auth-invitacion").value.trim();
+      if (invitacion) cuerpo.codigo_invitacion = invitacion;
+    }
+    const datos = await api(ruta, { method: "POST", body: cuerpo });
     estado.token = datos.token;
     estado.usuario = datos.usuario;
     guardarSesion();
@@ -151,102 +347,545 @@ async function enviarAuth(evento) {
   } catch (e) {
     mostrarError("auth-error", e.message);
   } finally {
-    boton.disabled = false;
+    botonEnviar.disabled = false;
   }
 }
 
 function cerrarSesion() {
+  if (llamada.estado !== "libre") terminarLlamada(true);
+  cerrarVisor();
   estado.token = null;
   estado.usuario = null;
-  estado.salaActual = null;
+  estado.conversacion = null;
+  estado.conversaciones = [];
+  estado.amigosDatos = { amigos: [], recibidas: [], enviadas: [] };
+  estado.miClavePublica = null;
+  estado.miHuella = "";
   guardarSesion();
   desconectarWS();
   mostrarVista("auth");
+  // La identidad de cifrado se queda en IndexedDB a propósito: si vuelves a
+  // entrar en este dispositivo, tu historial sigue siendo descifrable.
 }
 
+/**
+ * Punto de entrada tras login/registro o con sesión guardada.
+ * Refresca /api/yo, deriva a la vista de espera si está pendiente y, si está
+ * aprobado, asegura la identidad de cifrado y registra la clave pública.
+ */
 async function entrarApp() {
-  $("salas-usuario").textContent = estado.usuario
-    ? estado.usuario.nombre + " · " + estado.servidor.replace(/^https?:\/\//, "")
-    : "";
-  mostrarVista("salas");
+  if (estado.token) {
+    try {
+      estado.usuario = await api("/api/yo");
+      guardarSesion();
+    } catch (e) {
+      if (e.status === 401) return; // api() ya cerró sesión
+      if (e.status === 403) {
+        cerrarSesion();
+        mostrarError("auth-error", e.message);
+        return;
+      }
+      if (!estado.usuario) {
+        mostrarVista("auth");
+        mostrarError("auth-error", e.message);
+        return;
+      }
+      toast(e.message); // sin red: seguimos con la sesión guardada
+    }
+  }
+  if (!estado.usuario) {
+    mostrarVista("auth");
+    return;
+  }
+
+  if (estado.usuario.estado === "pendiente") {
+    $("espera-nombre").textContent = estado.usuario.nombre;
+    $("espera-codigo").textContent = estado.usuario.codigo_publico || "";
+    mostrarError("espera-error", "");
+    mostrarVista("espera");
+    return; // sin WS ni cripto hasta estar aprobado
+  }
+  if (estado.usuario.estado !== "aprobado") {
+    cerrarSesion();
+    mostrarError("auth-error",
+      "Tu cuenta está " + estado.usuario.estado + ". Habla con el administrador.");
+    return;
+  }
+
+  try {
+    await prepararCripto();
+  } catch (e) {
+    mostrarVista("auth");
+    mostrarError("auth-error", e.message);
+    return;
+  }
+
+  cargarRegistroClaves();
+  $("principal-usuario").textContent =
+    estado.usuario.nombre + " · " + estado.usuario.codigo_publico +
+    " · " + estado.servidor.replace(/^https?:\/\//, "");
+  $("nav-admin").hidden = !estado.usuario.es_admin;
+  mostrarVista("principal");
   conectarWS();
-  await cargarSalas();
-  // Permiso para avisar recordatorios aunque la pestaña no esté al frente.
+  cambiarSeccion("chats");
+  cargarAmigos(); // insignia de solicitudes + huellas
   if ("Notification" in window && Notification.permission === "default") {
     Notification.requestPermission().catch(() => {});
   }
 }
 
-// ───────────────────────── Salas ─────────────────────────
+/** Asegura identidad ECDH local y registra la clave pública si hace falta. */
+async function prepararCripto() {
+  const identidad = await Cripto.asegurarIdentidad(estado.servidor, estado.usuario.id);
+  estado.miClavePublica = identidad.clavePublicaJwkString;
+  estado.miHuella = identidad.huella;
 
-async function cargarSalas() {
-  try {
-    estado.salas = await api("/api/salas");
-    mostrarError("salas-error", "");
-  } catch (e) {
-    estado.salas = [];
-    mostrarError("salas-error", e.message);
+  const registrada = estado.usuario.clave_publica;
+  if (!mismaClave(registrada, estado.miClavePublica)) {
+    estado.usuario = await api("/api/clave-publica", {
+      method: "POST",
+      body: { clave_publica: estado.miClavePublica },
+    });
+    guardarSesion();
+    if (registrada && identidad.esNueva) {
+      toast("🔒 Se creó una clave de cifrado nueva en este dispositivo. " +
+        "Los mensajes anteriores no se podrán descifrar aquí.");
+    } else if (registrada) {
+      toast("🔒 La clave registrada era de otro dispositivo y se reemplazó " +
+        "por la de este. Los mensajes cifrados para la otra clave no se " +
+        "podrán leer aquí.");
+    }
   }
-  pintarSalas();
 }
 
-function pintarSalas() {
-  const lista = $("lista-salas");
+async function comprobarEstado() {
+  const botonComprobar = $("btn-comprobar-estado");
+  botonComprobar.disabled = true;
+  mostrarError("espera-error", "");
+  try {
+    estado.usuario = await api("/api/yo");
+    guardarSesion();
+    if (estado.usuario.estado === "aprobado") {
+      toast("¡Tu cuenta fue aprobada! 🎉");
+      await entrarApp();
+    } else if (estado.usuario.estado === "pendiente") {
+      toast("Todavía pendiente de aprobación. Vuelve a intentarlo en un rato.");
+    } else {
+      cerrarSesion();
+      mostrarError("auth-error",
+        "Tu cuenta fue " + estado.usuario.estado + ". Habla con el administrador.");
+    }
+  } catch (e) {
+    if (e.status !== 401) mostrarError("espera-error", e.message);
+  } finally {
+    botonComprobar.disabled = false;
+  }
+}
+
+// ───────────────────────── Perfil ─────────────────────────
+
+function pintarPerfil() {
+  if (!estado.usuario) return;
+  $("perfil-nombre").textContent = estado.usuario.nombre;
+  $("perfil-id").textContent = estado.usuario.codigo_publico || "—";
+  $("perfil-huella").textContent = estado.miHuella || "—";
+  $("perfil-estado").textContent =
+    "Estado: " + estado.usuario.estado +
+    (estado.usuario.es_admin ? " · Administrador 🛡️" : "") +
+    " · Servidor: " + estado.servidor.replace(/^https?:\/\//, "");
+}
+
+// ───────────────────────── Chats (DM + grupos) ─────────────────────────
+
+async function cargarConversaciones() {
+  if (!estado.token) return;
+  try {
+    estado.conversaciones = await api("/api/conversaciones") || [];
+    mostrarError("chats-error", "");
+  } catch (e) {
+    if (e.status !== 401) mostrarError("chats-error", e.message);
+  }
+  pintarConversaciones();
+}
+
+function pintarConversaciones() {
+  const lista = $("lista-conversaciones");
   lista.replaceChildren();
-  $("salas-vacio").hidden = estado.salas.length > 0;
-  for (const sala of estado.salas) {
+  const ordenadas = [...estado.conversaciones].sort((a, b) =>
+    String(b.ultimo_mensaje_en || "").localeCompare(String(a.ultimo_mensaje_en || "")));
+  $("chats-vacio").hidden = ordenadas.length > 0;
+  for (const conv of ordenadas) {
     const li = el("li");
-    li.appendChild(el("div", "sala-avatar", (sala.nombre || "?").trim().charAt(0).toUpperCase()));
+    li.appendChild(avatarDe(conv.nombre));
     const info = el("div", "sala-info");
-    info.appendChild(el("div", "nombre", sala.nombre));
-    info.appendChild(el("div", "mini", "Código: " + sala.codigo));
+    const nombre = el("div", "nombre", conv.nombre || "(sin nombre)");
+    if (conv.tipo === "grupo") nombre.appendChild(el("span", "chip", " grupo"));
+    info.appendChild(nombre);
+    info.appendChild(el("div", "mini",
+      conv.tipo === "dm"
+        ? (conv.codigo_publico || "") + (conv.en_linea ? " · en línea" : " · sin conexión")
+        : "Grupo · Código: " + (conv.codigo || "")));
     li.appendChild(info);
-    li.appendChild(el("span", "mini", "›"));
-    li.addEventListener("click", () => abrirSala(sala));
+    const meta = el("div", "conv-meta");
+    if (conv.ultimo_mensaje_en) {
+      meta.appendChild(el("span", "conv-hora", formatearHora(conv.ultimo_mensaje_en)));
+    }
+    if (conv.tipo === "dm") {
+      meta.appendChild(el("span", "presencia-punto" + (conv.en_linea ? "" : " apagado")));
+    }
+    li.appendChild(meta);
+    li.addEventListener("click", () => abrirConversacionDeLista(conv));
     lista.appendChild(li);
   }
 }
 
-async function crearSala(evento) {
+async function abrirConversacionDeLista(conv) {
+  if (conv.tipo === "grupo") {
+    abrirSala({ id: conv.id, nombre: conv.nombre, codigo: conv.codigo });
+    return;
+  }
+  // DM: conv.id es el id del amigo; su clave pública viene de Amigos o de buscar.
+  let amigo = estado.amigosDatos.amigos.find((a) => a.id === conv.id);
+  if (!amigo && conv.codigo_publico) {
+    try {
+      const datos = await api("/api/usuarios/buscar?codigo=" +
+        encodeURIComponent(conv.codigo_publico));
+      amigo = { ...datos.usuario, en_linea: conv.en_linea };
+    } catch (e) {
+      toast(e.message);
+      return;
+    }
+  }
+  if (!amigo) {
+    amigo = {
+      id: conv.id, nombre: conv.nombre,
+      codigo_publico: conv.codigo_publico, en_linea: conv.en_linea,
+      clave_publica: null,
+    };
+  }
+  abrirDM(amigo);
+}
+
+async function crearGrupo(evento) {
   evento.preventDefault();
-  const nombre = $("crear-sala-nombre").value.trim();
+  const nombre = $("crear-grupo-nombre").value.trim();
   if (!nombre) return;
   try {
     const sala = await api("/api/salas", { method: "POST", body: { nombre } });
-    $("crear-sala-nombre").value = "";
-    $("sala-creada-codigo").textContent = sala.codigo;
-    $("sala-creada").hidden = false;
-    $("btn-copiar-codigo").onclick = () => copiarTexto(sala.codigo);
-    if (!estado.salas.some((s) => s.id === sala.id)) estado.salas.push(sala);
-    pintarSalas();
-    toast("Sala «" + sala.nombre + "» creada. Comparte el código " + sala.codigo);
+    $("crear-grupo-nombre").value = "";
+    $("grupo-creado-codigo").textContent = sala.codigo;
+    $("grupo-creado").hidden = false;
+    $("btn-copiar-codigo-grupo").onclick = () =>
+      copiarTexto(sala.codigo, "Código del grupo");
+    toast("Grupo «" + sala.nombre + "» creado. Comparte el código " + sala.codigo);
+    await cargarConversaciones();
   } catch (e) {
-    mostrarError("salas-error", e.message);
+    mostrarError("chats-error", e.message);
   }
 }
 
-async function unirseSala(evento) {
+async function unirseGrupo(evento) {
   evento.preventDefault();
-  const codigo = $("unirse-codigo").value.trim();
+  const codigo = $("unirse-grupo-codigo").value.trim();
   if (!codigo) return;
   try {
     const sala = await api("/api/salas/unirse", { method: "POST", body: { codigo } });
-    $("unirse-codigo").value = "";
-    if (sala && sala.id && !estado.salas.some((s) => s.id === sala.id)) estado.salas.push(sala);
-    await cargarSalas();
-    const destino = estado.salas.find((s) => s.codigo === codigo) || sala;
-    if (destino && destino.id) abrirSala(destino);
+    $("unirse-grupo-codigo").value = "";
+    await cargarConversaciones();
+    if (sala && sala.id) abrirSala(sala);
   } catch (e) {
-    mostrarError("salas-error", e.message);
+    mostrarError("chats-error", e.message);
   }
 }
 
-async function copiarTexto(texto) {
+// ───────────────────────── Amigos ─────────────────────────
+
+async function cargarAmigos() {
+  if (!estado.token) return;
   try {
-    await navigator.clipboard.writeText(texto);
-    toast("Código copiado: " + texto);
-  } catch {
-    toast("Código de invitación: " + texto); // sin portapapeles: al menos se ve
+    const datos = await api("/api/amigos");
+    estado.amigosDatos = {
+      amigos: datos.amigos || [],
+      recibidas: datos.recibidas || [],
+      enviadas: datos.enviadas || [],
+    };
+    await registrarClavesVistas(estado.amigosDatos.amigos);
+    await registrarClavesVistas(estado.amigosDatos.recibidas.map((s) => s.usuario));
+  } catch (e) {
+    if (e.status !== 401) toast(e.message);
+  }
+  pintarAmigos();
+  actualizarBotonLlamarDM();
+}
+
+function filaPersona(usuario, opciones = {}) {
+  const li = el("li");
+  if (opciones.enLinea != null) {
+    li.appendChild(el("span", "presencia-punto" + (opciones.enLinea ? "" : " apagado")));
+  }
+  li.appendChild(avatarDe(usuario.nombre));
+  const info = el("div", "sala-info");
+  const nombre = el("div", "nombre", usuario.nombre || "(sin nombre)");
+  if (usuario.es_admin) nombre.appendChild(el("span", "chip admin", " admin"));
+  if (opciones.chipEstado) {
+    nombre.appendChild(el("span", "chip " + usuario.estado, " " + usuario.estado));
+  }
+  info.appendChild(nombre);
+  info.appendChild(el("div", "mini",
+    (usuario.codigo_publico || "") +
+    (opciones.enLinea != null ? (opciones.enLinea ? " · en línea" : " · sin conexión") : "") +
+    (opciones.extra ? " · " + opciones.extra : "")));
+  if (opciones.huella) {
+    const registro = estado.registroClaves[usuario.id];
+    if (!usuario.clave_publica) {
+      info.appendChild(el("div", "aviso-clave",
+        "⚠ Todavía no tiene clave de cifrado (no ha entrado en la app)."));
+    } else if (registro) {
+      info.appendChild(el("div", "huella-corta",
+        "Huella: " + registro.huellaActual.slice(0, 29) + "… " +
+        (registro.verificada ? "✓ verificada" : "(sin verificar)")));
+      if (registro.cambioSinVerificar) {
+        info.appendChild(el("div", "aviso-clave",
+          "⚠ Su clave de cifrado cambió desde la última vez. Puede ser un " +
+          "teléfono nuevo… o alguien suplantándolo. Verifica su huella por " +
+          "otro canal antes de confiar."));
+      }
+    }
+  }
+  li.appendChild(info);
+  if (opciones.acciones && opciones.acciones.length) {
+    const acciones = el("div", "persona-acciones");
+    for (const accion of opciones.acciones) acciones.appendChild(accion);
+    li.appendChild(acciones);
+  }
+  return li;
+}
+
+function pintarAmigos() {
+  const { amigos, recibidas, enviadas } = estado.amigosDatos;
+  const insignia = $("amigos-insignia");
+  insignia.textContent = String(recibidas.length);
+  insignia.hidden = recibidas.length === 0;
+
+  $("bloque-recibidas").hidden = recibidas.length === 0;
+  const listaRecibidas = $("lista-recibidas");
+  listaRecibidas.replaceChildren();
+  for (const solicitud of recibidas) {
+    listaRecibidas.appendChild(filaPersona(solicitud.usuario, {
+      acciones: [
+        boton("Aceptar", "primario pequeno", () =>
+          responderSolicitud(solicitud.solicitud_id, "aceptar", solicitud.usuario)),
+        boton("Rechazar", "pequeno", () =>
+          responderSolicitud(solicitud.solicitud_id, "rechazar", solicitud.usuario)),
+      ],
+    }));
+  }
+
+  $("bloque-enviadas").hidden = enviadas.length === 0;
+  const listaEnviadas = $("lista-enviadas");
+  listaEnviadas.replaceChildren();
+  for (const solicitud of enviadas) {
+    listaEnviadas.appendChild(filaPersona(solicitud.usuario, {
+      extra: "esperando respuesta",
+    }));
+  }
+
+  const listaAmigos = $("lista-amigos");
+  listaAmigos.replaceChildren();
+  $("amigos-vacio").hidden = amigos.length > 0;
+  for (const amigo of amigos) {
+    const registro = estado.registroClaves[amigo.id];
+    const acciones = [
+      boton("💬 Chat", "primario pequeno", () => abrirDM(amigo)),
+    ];
+    const btnLlamar = boton("📞 Llamar", "pequeno", () => iniciarLlamada(amigo, null));
+    btnLlamar.disabled = !amigo.en_linea || llamada.estado !== "libre";
+    acciones.push(btnLlamar);
+    if (amigo.clave_publica && registro && !registro.verificada) {
+      acciones.push(boton("✓ Marcar huella verificada", "pequeno", () =>
+        marcarHuellaVerificada(amigo.id, amigo.nombre)));
+    }
+    acciones.push(boton("Eliminar", "fantasma pequeno", () => eliminarAmigo(amigo)));
+    listaAmigos.appendChild(filaPersona(amigo, {
+      enLinea: !!amigo.en_linea,
+      huella: true,
+      acciones,
+    }));
+  }
+}
+
+async function buscarAmigo(evento) {
+  evento.preventDefault();
+  const codigo = $("buscar-codigo").value.trim().toUpperCase();
+  if (!codigo) return;
+  mostrarError("buscar-error", "");
+  $("buscar-resultado").hidden = true;
+  if (estado.usuario && codigo === estado.usuario.codigo_publico) {
+    mostrarError("buscar-error", "Ese es tu propio ID. Compártelo para que te agreguen.");
+    return;
+  }
+  try {
+    const datos = await api("/api/usuarios/buscar?codigo=" + encodeURIComponent(codigo));
+    estado.ultimoBuscado = datos;
+    await registrarClaveVista(datos.usuario);
+    pintarResultadoBusqueda();
+  } catch (e) {
+    mostrarError("buscar-error", e.message);
+  }
+}
+
+function pintarResultadoBusqueda() {
+  const contenedor = $("buscar-resultado");
+  contenedor.replaceChildren();
+  if (!estado.ultimoBuscado) {
+    contenedor.hidden = true;
+    return;
+  }
+  const { usuario, relacion } = estado.ultimoBuscado;
+  const acciones = [];
+  if (relacion === "ninguna") {
+    acciones.push(boton("Solicitar amistad", "primario pequeno", async () => {
+      try {
+        await api("/api/amigos/solicitar", {
+          method: "POST",
+          body: { codigo_publico: usuario.codigo_publico },
+        });
+        toast("Solicitud enviada a " + usuario.nombre + ".");
+        estado.ultimoBuscado.relacion = "enviada";
+        pintarResultadoBusqueda();
+        cargarAmigos();
+      } catch (e) {
+        toast(e.message);
+      }
+    }));
+  } else if (relacion === "enviada") {
+    const b = boton("Solicitud enviada", "pequeno", () => {});
+    b.disabled = true;
+    acciones.push(b);
+  } else if (relacion === "recibida") {
+    acciones.push(boton("Aceptar su solicitud", "primario pequeno", async () => {
+      await cargarAmigos();
+      const solicitud = estado.amigosDatos.recibidas
+        .find((s) => s.usuario.id === usuario.id);
+      if (!solicitud) {
+        toast("La solicitud ya no está. Actualiza la lista.");
+        return;
+      }
+      await responderSolicitud(solicitud.solicitud_id, "aceptar", usuario);
+      estado.ultimoBuscado.relacion = "amigos";
+      pintarResultadoBusqueda();
+    }));
+  } else if (relacion === "amigos") {
+    const b = boton("Ya son amigos ✓", "pequeno", () => {});
+    b.disabled = true;
+    acciones.push(b);
+    acciones.push(boton("💬 Chat", "primario pequeno", () => {
+      const amigo = estado.amigosDatos.amigos.find((a) => a.id === usuario.id) || usuario;
+      abrirDM(amigo);
+    }));
+  }
+  const lista = el("ul", "lista-personas");
+  lista.appendChild(filaPersona(usuario, { huella: true, acciones }));
+  contenedor.appendChild(lista);
+  contenedor.hidden = false;
+}
+
+async function responderSolicitud(solicitudId, accion, usuario) {
+  try {
+    await api("/api/amigos/" + solicitudId + "/" + accion, { method: "POST" });
+    toast(accion === "aceptar"
+      ? "Ahora " + usuario.nombre + " y tú son amigos. 🎉"
+      : "Solicitud de " + usuario.nombre + " rechazada.");
+    await cargarAmigos();
+    cargarConversaciones();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function eliminarAmigo(amigo) {
+  if (!confirm("¿Eliminar a " + amigo.nombre + " de tus amigos? " +
+      "Ya no podrán escribirse ni llamarse.")) return;
+  try {
+    await api("/api/amigos/" + amigo.id, { method: "DELETE" });
+    toast(amigo.nombre + " eliminado de tus amigos.");
+    await cargarAmigos();
+    cargarConversaciones();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+// ───────────────────────── Admin ─────────────────────────
+
+async function cargarAdmin() {
+  if (!estado.usuario || !estado.usuario.es_admin) return;
+  try {
+    estado.usuariosAdmin = await api("/api/admin/usuarios") || [];
+    mostrarError("admin-error", "");
+  } catch (e) {
+    if (e.status !== 401) mostrarError("admin-error", e.message);
+  }
+  pintarAdmin();
+}
+
+function accionesAdmin(usuario) {
+  if (estado.usuario && usuario.id === estado.usuario.id) return [];
+  const acciones = [];
+  const hacer = (accion, texto, clase) => boton(texto, clase + " pequeno", async () => {
+    try {
+      await api("/api/admin/usuarios/" + usuario.id + "/" + accion, { method: "POST" });
+      toast(usuario.nombre + ": " + texto.toLowerCase() + " ✓");
+      await cargarAdmin();
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+  if (usuario.estado === "pendiente") {
+    acciones.push(hacer("aprobar", "Aprobar", "exito"));
+    acciones.push(hacer("rechazar", "Rechazar", "peligro"));
+  } else if (usuario.estado === "aprobado") {
+    acciones.push(hacer("desactivar", "Desactivar", "peligro"));
+  } else if (usuario.estado === "desactivado") {
+    acciones.push(hacer("activar", "Activar", "exito"));
+  } else if (usuario.estado === "rechazado") {
+    acciones.push(hacer("aprobar", "Aprobar", "exito"));
+  }
+  return acciones;
+}
+
+function pintarAdmin() {
+  const pendientes = estado.usuariosAdmin.filter((u) => u.estado === "pendiente");
+  const listaPendientes = $("lista-pendientes");
+  listaPendientes.replaceChildren();
+  $("pendientes-vacio").hidden = pendientes.length > 0;
+  for (const usuario of pendientes) {
+    listaPendientes.appendChild(filaPersona(usuario, {
+      chipEstado: true,
+      acciones: accionesAdmin(usuario),
+    }));
+  }
+  const listaUsuarios = $("lista-usuarios");
+  listaUsuarios.replaceChildren();
+  for (const usuario of estado.usuariosAdmin) {
+    listaUsuarios.appendChild(filaPersona(usuario, {
+      chipEstado: true,
+      extra: estado.usuario && usuario.id === estado.usuario.id ? "tú" : null,
+      acciones: accionesAdmin(usuario),
+    }));
+  }
+}
+
+async function generarInvitacion() {
+  try {
+    const datos = await api("/api/admin/invitaciones", { method: "POST" });
+    $("invitacion-codigo").textContent = datos.codigo;
+    $("invitacion-creada").hidden = false;
+    $("btn-copiar-invitacion").onclick = () =>
+      copiarTexto(datos.codigo, "Código de invitación");
+    toast("Código de invitación generado.");
+  } catch (e) {
+    mostrarError("admin-error", e.message);
   }
 }
 
@@ -263,7 +902,10 @@ function conectarWS() {
   ws.onopen = () => {
     estado.wsReintentoMs = 1000;
     $("estado-conexion").classList.add("ok");
-    if (estado.salaActual) enviarWS({ tipo: "entrar_sala", sala_id: estado.salaActual.id });
+    const conv = estado.conversacion;
+    if (conv && conv.modo === "sala") {
+      enviarWS({ tipo: "entrar_sala", sala_id: conv.sala.id });
+    }
   };
   ws.onmessage = (ev) => {
     let datos;
@@ -297,48 +939,168 @@ function enviarWS(objeto) {
   return false;
 }
 
+let temporizadorRefrescoAmigos = null;
+function refrescarAmigosYChats() {
+  clearTimeout(temporizadorRefrescoAmigos);
+  temporizadorRefrescoAmigos = setTimeout(() => {
+    cargarAmigos();
+    cargarConversaciones();
+  }, 300);
+}
+
+/** ¿Este mensaje pertenece a la conversación abierta? */
+function mensajeEsDeConversacionAbierta(mensaje) {
+  const conv = estado.conversacion;
+  if (!conv || !mensaje) return false;
+  if (conv.modo === "sala") return mensaje.sala_id === conv.sala.id;
+  // DM: dm_con identifica al otro; autor_id cubre el caso simétrico.
+  // sala_id debe ser null: un mensaje de grupo de ese mismo amigo no es DM.
+  return mensaje.sala_id == null &&
+    (mensaje.dm_con === conv.amigo.id || mensaje.autor_id === conv.amigo.id);
+}
+
 function manejarEventoWS(datos) {
   switch (datos.tipo) {
-    case "mensaje":
-      if (estado.salaActual && datos.mensaje && datos.mensaje.sala_id === estado.salaActual.id) {
-        pintarMensaje(datos.mensaje, true);
+    case "mensaje": {
+      const mensaje = datos.mensaje;
+      if (!mensaje) break;
+      if (mensajeEsDeConversacionAbierta(mensaje)) {
+        pintarMensaje(mensaje, true);
+      } else {
+        // Otra conversación: reordenar la lista de Chats por actividad y
+        // avisar sin contenido (ni texto ni remitente en el toast).
+        cargarConversaciones();
+        if (estado.usuario && mensaje.autor_id !== estado.usuario.id) {
+          toast("💬 Mensaje nuevo");
+        }
       }
       break;
-    case "presencia":
-      if (estado.salaActual && datos.sala_id === estado.salaActual.id) {
+    }
+    case "presencia": {
+      const conv = estado.conversacion;
+      if (conv && conv.modo === "sala" && datos.sala_id === conv.sala.id) {
         estado.presencia = datos.usuarios || [];
         pintarPresencia();
       }
       break;
+    }
     case "senal":
       manejarSenal(datos);
       break;
-    case "evento":
-      if (estado.salaActual && datos.evento && datos.evento.sala_id === estado.salaActual.id) {
+    case "evento": {
+      const evento = datos.evento;
+      const conv = estado.conversacion;
+      if (evento && conv &&
+          ((conv.modo === "sala" && evento.sala_id === conv.sala.id) ||
+           (conv.modo === "dm" && evento.dm_con === conv.amigo.id))) {
         cargarEventos();
       }
       break;
+    }
     case "recordatorio":
       avisarRecordatorio(datos.evento);
+      break;
+    case "amistad":
+    case "presencia_amigos":
+      refrescarAmigosYChats();
+      break;
+    case "error":
+      if (datos.error) toast(datos.error);
       break;
   }
 }
 
-// ───────────────────────── Sala: abrir y pestañas ─────────────────────────
+// ───────────────── Conversación (grupo o DM) ─────────────────
 
-async function abrirSala(sala) {
-  estado.salaActual = sala;
+function contextoMensajes() {
+  const conv = estado.conversacion;
+  if (conv.modo === "sala") return "sala:" + conv.sala.id;
+  const a = estado.usuario.id;
+  const b = conv.amigo.id;
+  return "dm:" + Math.min(a, b) + ":" + Math.max(a, b);
+}
+
+function contextoEventos() {
+  const conv = estado.conversacion;
+  if (conv.modo === "sala") return "evento:sala:" + conv.sala.id;
+  const a = estado.usuario.id;
+  const b = conv.amigo.id;
+  return "evento:dm:" + Math.min(a, b) + ":" + Math.max(a, b);
+}
+
+function rutaConversacion(recurso) {
+  const conv = estado.conversacion;
+  return conv.modo === "sala"
+    ? "/api/salas/" + conv.sala.id + "/" + recurso
+    : "/api/dm/" + conv.amigo.id + "/" + recurso;
+}
+
+function prepararVistaConversacion() {
   estado.mensajesVistos = new Set();
+  estado.eventos = [];
   estado.presencia = [];
-  $("sala-nombre").textContent = sala.nombre;
-  $("sala-meta").textContent = "Código: " + sala.codigo;
   $("mensajes").replaceChildren();
+  $("lista-eventos").replaceChildren();
   mostrarVista("sala");
   cambiarPanel("chat");
   pintarPresencia();
+}
+
+async function abrirSala(sala) {
+  estado.conversacion = { modo: "sala", sala, miembros: [] };
+  $("sala-nombre").textContent = sala.nombre;
+  $("sala-meta").textContent = "Grupo · Código: " + sala.codigo;
+  $("pestanas-sala").hidden = false;
+  $("pestana-llamadas").hidden = false;
+  $("btn-copiar-codigo-sala").hidden = false;
+  $("btn-llamar-dm").hidden = true;
+  prepararVistaConversacion();
   enviarWS({ tipo: "entrar_sala", sala_id: sala.id });
+  // Miembros primero: sus claves públicas hacen falta para descifrar.
+  await cargarMiembros();
   await Promise.all([cargarMensajes(), cargarEventos()]);
   $("input-texto").focus();
+}
+
+async function abrirDM(amigo) {
+  estado.conversacion = { modo: "dm", amigo };
+  $("sala-nombre").textContent = amigo.nombre;
+  pintarMetaDM();
+  $("pestanas-sala").hidden = false; // Chat + Agenda también en DM
+  $("pestana-llamadas").hidden = true; // presencia/llamar: botón en cabecera
+  $("btn-copiar-codigo-sala").hidden = true;
+  $("btn-llamar-dm").hidden = false;
+  actualizarBotonLlamarDM();
+  prepararVistaConversacion();
+  await registrarClaveVista(amigo);
+  await Promise.all([cargarMensajes(), cargarEventos()]);
+  $("input-texto").focus();
+}
+
+function pintarMetaDM() {
+  const conv = estado.conversacion;
+  if (!conv || conv.modo !== "dm") return;
+  $("sala-meta").textContent =
+    conv.amigo.codigo_publico + (conv.amigo.en_linea ? " · en línea" : " · sin conexión");
+}
+
+function actualizarBotonLlamarDM() {
+  const conv = estado.conversacion;
+  const btn = $("btn-llamar-dm");
+  if (!conv || conv.modo !== "dm") return;
+  // En línea según la lista de amigos más reciente, si la tenemos.
+  const fresco = estado.amigosDatos.amigos.find((a) => a.id === conv.amigo.id);
+  if (fresco) conv.amigo.en_linea = fresco.en_linea;
+  btn.disabled = !conv.amigo.en_linea || llamada.estado !== "libre";
+  btn.title = conv.amigo.en_linea ? "Llamar" : "Sin conexión";
+  pintarMetaDM();
+}
+
+function volverAChats() {
+  estado.conversacion = null;
+  cerrarVisor();
+  mostrarVista("principal");
+  cambiarSeccion("chats"); // recarga la lista ordenada por actividad
 }
 
 function cambiarPanel(panel) {
@@ -348,59 +1110,153 @@ function cambiarPanel(panel) {
   if (panel === "chat") bajarChat(false);
 }
 
-// ───────────────────────── Chat ─────────────────────────
-
-async function cargarMensajes() {
-  if (!estado.salaActual) return;
+async function cargarMiembros() {
+  const conv = estado.conversacion;
+  if (!conv || conv.modo !== "sala") return [];
   try {
-    const mensajes = await api("/api/salas/" + estado.salaActual.id + "/mensajes");
-    for (const m of mensajes) pintarMensaje(m, false);
-    bajarChat(false);
+    conv.miembros = await api("/api/salas/" + conv.sala.id + "/miembros") || [];
+    await registrarClavesVistas(conv.miembros);
+    $("sala-meta").textContent =
+      "Grupo · Código: " + conv.sala.codigo + " · " + conv.miembros.length + " miembros";
   } catch (e) {
     toast(e.message);
   }
+  return conv.miembros;
 }
 
-function pintarMensaje(mensaje, enVivo) {
-  if (!mensaje || mensaje.id == null || estado.mensajesVistos.has(mensaje.id)) return;
-  estado.mensajesVistos.add(mensaje.id);
-
-  const contenedor = $("mensajes");
-  const cercaDelFondo = contenedor.scrollHeight - contenedor.scrollTop - contenedor.clientHeight < 160;
-  const propio = estado.usuario && mensaje.autor_id === estado.usuario.id;
-
-  const burbuja = el("div", "mensaje" + (propio ? " propio" : ""));
-  if (!propio) burbuja.appendChild(el("div", "autor", mensaje.autor_nombre || "Alguien"));
-
-  if (mensaje.archivo_url) {
-    const url = urlArchivo(mensaje.archivo_url);
-    if (mensaje.archivo_tipo === "video") {
-      const video = document.createElement("video");
-      video.src = url;
-      video.controls = true;
-      video.preload = "metadata";
-      video.playsInline = true;
-      burbuja.appendChild(video);
-    } else {
-      const img = document.createElement("img");
-      img.src = url;
-      img.alt = "Foto compartida";
-      img.loading = "lazy";
-      burbuja.appendChild(img);
+/**
+ * Destinatarios de un envío en la conversación abierta, con clave pública
+ * fresca: miembros del grupo, o [yo, amigo] en DM. Lanza con mensaje claro
+ * si a alguien le falta clave (no se envía nada a medias).
+ */
+async function obtenerDestinatarios() {
+  const conv = estado.conversacion;
+  let destinatarios;
+  if (conv.modo === "sala") {
+    destinatarios = await cargarMiembros();
+    if (!destinatarios.length) {
+      throw new Error("No se pudieron cargar los miembros del grupo.");
     }
-    const enlace = el("a", "descargar", "⬇ Abrir / descargar");
-    enlace.href = url;
-    enlace.target = "_blank";
-    enlace.rel = "noopener";
-    enlace.download = "";
-    burbuja.appendChild(enlace);
+  } else {
+    // Clave fresca del amigo (pudo cambiar de dispositivo).
+    if (conv.amigo.codigo_publico) {
+      const datos = await api("/api/usuarios/buscar?codigo=" +
+        encodeURIComponent(conv.amigo.codigo_publico));
+      if (datos.relacion !== "amigos") {
+        throw new Error("Ya no son amigos: no se puede enviar el mensaje.");
+      }
+      conv.amigo = { ...conv.amigo, ...datos.usuario };
+      await registrarClaveVista(conv.amigo);
+      pintarMetaDM();
+    }
+    destinatarios = [
+      { id: estado.usuario.id, nombre: estado.usuario.nombre, clave_publica: estado.miClavePublica },
+      conv.amigo,
+    ];
   }
+  const sinClave = destinatarios.filter((d) =>
+    d.id === estado.usuario.id ? !estado.miClavePublica : !d.clave_publica);
+  if (sinClave.length) {
+    throw new Error("No se puede enviar cifrado: " +
+      sinClave.map((d) => d.nombre || ("usuario " + d.id)).join(", ") +
+      " todavía no tiene clave de cifrado. Pídele que entre a la app y reintenta.");
+  }
+  // Mi copia siempre con mi clave actual, venga lo que venga del servidor.
+  return destinatarios.map((d) => d.id === estado.usuario.id
+    ? { ...d, clave_publica: estado.miClavePublica }
+    : d);
+}
 
-  if (mensaje.texto) burbuja.appendChild(el("div", "texto", mensaje.texto));
-  burbuja.appendChild(el("div", "hora", formatearHora(mensaje.creado_en)));
-  contenedor.appendChild(burbuja);
+// ───────────────────────── Chat cifrado ─────────────────────────
 
-  if (!enVivo || propio || cercaDelFondo) bajarChat(enVivo);
+async function cargarMensajes() {
+  if (!estado.conversacion) return;
+  try {
+    const mensajes = await api(rutaConversacion("mensajes")) || [];
+    for (const m of mensajes) pintarMensaje(m, false);
+    await estado.colaPintado;
+    bajarChat(false);
+  } catch (e) {
+    if (e.status !== 401) toast(e.message);
+  }
+}
+
+/**
+ * Descifra mi copia de un mensaje. Prueba las claves conocidas del autor
+ * (actual y anteriores). Devuelve el objeto plaintext o null si no se pudo
+ * (clave distinta, autor desconocido, copia manipulada…).
+ */
+async function descifrarMensaje(mensaje) {
+  if (!mensaje.iv || !mensaje.ciphertext) return null;
+  let contexto;
+  if (mensaje.sala_id != null) {
+    contexto = "sala:" + mensaje.sala_id;
+  } else {
+    const otro = mensaje.autor_id === estado.usuario.id
+      ? mensaje.dm_con
+      : mensaje.autor_id;
+    contexto = "dm:" + Math.min(estado.usuario.id, otro) +
+      ":" + Math.max(estado.usuario.id, otro);
+  }
+  const candidatas = mensaje.autor_id === estado.usuario.id
+    ? [estado.miClavePublica]
+    : clavesConocidasDe(mensaje.autor_id);
+  // Clave actual del miembro/amigo abierto, por si aún no estaba registrada.
+  const conv = estado.conversacion;
+  if (conv && mensaje.autor_id !== estado.usuario.id) {
+    const conocido = conv.modo === "sala"
+      ? conv.miembros.find((m) => m.id === mensaje.autor_id)
+      : (conv.amigo.id === mensaje.autor_id ? conv.amigo : null);
+    if (conocido && conocido.clave_publica &&
+        !candidatas.includes(conocido.clave_publica)) {
+      candidatas.unshift(conocido.clave_publica);
+    }
+  }
+  for (const claveAutor of candidatas) {
+    if (!claveAutor) continue;
+    try {
+      const plano = await Cripto.descifrarCopia(
+        { iv: mensaje.iv, ciphertext: mensaje.ciphertext },
+        claveAutor, contexto, mensaje.autor_id, estado.usuario.id);
+      return JSON.parse(plano);
+    } catch { /* probar la siguiente clave conocida */ }
+  }
+  return null;
+}
+
+/** Pinta en orden de llegada (cola), con dedupe por id REST vs WS. */
+function pintarMensaje(mensaje, enVivo) {
+  const convAlPintar = estado.conversacion;
+  estado.colaPintado = estado.colaPintado.then(async () => {
+    if (!mensaje || mensaje.id == null) return;
+    if (estado.conversacion !== convAlPintar) return; // cambió de conversación
+    if (estado.mensajesVistos.has(mensaje.id)) return;
+    estado.mensajesVistos.add(mensaje.id);
+
+    const contenedor = $("mensajes");
+    const cercaDelFondo =
+      contenedor.scrollHeight - contenedor.scrollTop - contenedor.clientHeight < 160;
+    const propio = estado.usuario && mensaje.autor_id === estado.usuario.id;
+
+    const burbuja = el("div", "mensaje" + (propio ? " propio" : ""));
+    if (!propio) burbuja.appendChild(el("div", "autor", mensaje.autor_nombre || "Alguien"));
+
+    const plano = await descifrarMensaje(mensaje);
+    if (estado.conversacion !== convAlPintar) return;
+    if (!plano) {
+      burbuja.appendChild(el("div", "texto no-descifrado",
+        "🔒 No se pudo descifrar (clave distinta)"));
+    } else if (mensaje.tipo === "archivo" || plano.tipo === "archivo") {
+      burbuja.appendChild(tarjetaArchivo(mensaje, plano));
+    } else {
+      burbuja.appendChild(el("div", "texto", plano.texto || ""));
+    }
+    burbuja.appendChild(el("div", "hora", formatearHora(mensaje.creado_en)));
+    contenedor.appendChild(burbuja);
+
+    if (!enVivo || propio || cercaDelFondo) bajarChat(enVivo);
+  }).catch(() => {});
+  return estado.colaPintado;
 }
 
 function bajarChat(suave) {
@@ -408,41 +1264,82 @@ function bajarChat(suave) {
   contenedor.scrollTo({ top: contenedor.scrollHeight, behavior: suave ? "smooth" : "auto" });
 }
 
-function enviarTexto(evento) {
+async function enviarTexto(evento) {
   evento.preventDefault();
   const input = $("input-texto");
   const texto = input.value.trim();
-  if (!texto || !estado.salaActual) return;
-  const ok = enviarWS({ tipo: "mensaje", sala_id: estado.salaActual.id, texto });
-  if (!ok) {
-    toast("Sin conexión: el mensaje no se envió. Reintentando conectar…");
-    conectarWS();
-    return;
+  if (!texto || !estado.conversacion) return;
+  const btnEnviar = $("btn-enviar");
+  btnEnviar.disabled = true;
+  try {
+    const destinatarios = await obtenerDestinatarios();
+    const copias = await Cripto.cifrarParaDestinatarios(
+      JSON.stringify({ texto }), destinatarios, contextoMensajes());
+    const mensaje = await api(rutaConversacion("mensajes"), {
+      method: "POST",
+      body: { copias },
+    });
+    input.value = "";
+    pintarMensaje(mensaje, true); // el eco WS se deduplica por id
+    cargarConversaciones();
+  } catch (e) {
+    toast(e.message); // el texto se queda en el input para reintentar
+  } finally {
+    btnEnviar.disabled = false;
   }
-  input.value = "";
-  // El servidor devuelve el mensaje por WS (también al autor) y ahí se pinta.
+}
+
+// ─────────────── Archivos cifrados (solo dentro de la app) ───────────────
+
+function tarjetaArchivo(mensaje, plano) {
+  const esVideo = (plano.mime || "").startsWith("video/");
+  const tarjeta = el("div", "tarjeta-archivo");
+  tarjeta.appendChild(el("span", "icono-archivo", esVideo ? "🎬" : "🖼️"));
+  const info = el("div", "info-archivo");
+  info.appendChild(el("div", "titulo-archivo",
+    esVideo ? "🔒 Video cifrado" : "🔒 Foto cifrada"));
+  if (plano.nombre) info.appendChild(el("div", "nombre-archivo", plano.nombre));
+  info.appendChild(el("div", "nombre-archivo", "Solo visible dentro de la app"));
+  tarjeta.appendChild(info);
+  tarjeta.appendChild(boton("Ver", "primario pequeno", () => verArchivo(mensaje, plano)));
+  return tarjeta;
 }
 
 async function subirArchivo(evento) {
   const input = evento.target;
   const archivo = input.files && input.files[0];
   input.value = ""; // permite volver a elegir el mismo archivo
-  if (!archivo || !estado.salaActual) return;
+  if (!archivo || !estado.conversacion) return;
   if (!/^(image|video)\//.test(archivo.type)) {
     toast("Solo se pueden adjuntar fotos o videos.");
     return;
   }
-  const formData = new FormData();
-  formData.append("archivo", archivo);
   $("subiendo").hidden = false;
   try {
-    const mensaje = await api("/api/salas/" + estado.salaActual.id + "/archivos", {
+    const destinatarios = await obtenerDestinatarios();
+    // Cifrar ANTES de subir: el servidor solo recibe el blob cifrado.
+    const { bytesCifrados, claveArchivoB64, ivArchivoB64 } =
+      await Cripto.cifrarArchivo(await archivo.arrayBuffer());
+    const plano = JSON.stringify({
+      tipo: "archivo",
+      mime: archivo.type,
+      nombre: archivo.name,
+      claveArchivoB64,
+      ivArchivoB64,
+    });
+    const copias = await Cripto.cifrarParaDestinatarios(
+      plano, destinatarios, contextoMensajes());
+    const formData = new FormData();
+    formData.append("archivo",
+      new Blob([bytesCifrados], { type: "application/octet-stream" }),
+      "cifrado.bin");
+    formData.append("copias", JSON.stringify(copias));
+    const mensaje = await api(rutaConversacion("archivos"), {
       method: "POST",
       body: formData,
     });
-    // La respuesta ya es el mensaje creado; si el WS también lo difunde,
-    // el dedupe por id evita pintarlo dos veces.
     pintarMensaje(mensaje, true);
+    cargarConversaciones();
   } catch (e) {
     toast("No se pudo subir: " + e.message);
   } finally {
@@ -450,17 +1347,106 @@ async function subirArchivo(evento) {
   }
 }
 
-// ───────────────────────── Agenda ─────────────────────────
+/**
+ * Baja el blob cifrado, lo descifra en memoria y lo muestra en el visor
+ * interno. Sin enlace de descarga, sin abrir fuera, sin guardar en galería:
+ * el blob URL se revoca al cerrar. (Las capturas de pantalla no se pueden
+ * impedir; la nota del visor lo dice.)
+ */
+async function verArchivo(mensaje, plano) {
+  try {
+    toast("🔒 Descifrando…");
+    const cifrado = await bajarArchivoCifrado(mensaje.archivo_id);
+    const claro = await Cripto.descifrarArchivo(
+      cifrado, plano.claveArchivoB64, plano.ivArchivoB64);
+    cerrarVisor();
+    estado.visorUrl = URL.createObjectURL(
+      new Blob([claro], { type: plano.mime || "application/octet-stream" }));
+    const media = $("visor-media");
+    media.replaceChildren();
+    let nodo;
+    if ((plano.mime || "").startsWith("video/")) {
+      nodo = document.createElement("video");
+      nodo.controls = true;
+      nodo.playsInline = true;
+      nodo.setAttribute("controlsList", "nodownload");
+      nodo.autoplay = true;
+    } else {
+      nodo = document.createElement("img");
+      nodo.alt = plano.nombre || "Foto cifrada";
+      nodo.draggable = false;
+    }
+    nodo.src = estado.visorUrl;
+    nodo.addEventListener("contextmenu", (e) => e.preventDefault());
+    media.appendChild(nodo);
+    $("visor-titulo").textContent = "🔒 " + (plano.nombre || "Archivo cifrado");
+    $("visor").hidden = false;
+  } catch (e) {
+    toast("No se pudo abrir: " + e.message);
+  }
+}
+
+function cerrarVisor() {
+  const media = $("visor-media");
+  const video = media.querySelector("video");
+  if (video) video.pause();
+  media.replaceChildren();
+  if (estado.visorUrl) {
+    URL.revokeObjectURL(estado.visorUrl);
+    estado.visorUrl = null;
+  }
+  $("visor").hidden = true;
+}
+
+// ───────────────────────── Agenda cifrada ─────────────────────────
 
 async function cargarEventos() {
-  if (!estado.salaActual) return;
+  if (!estado.conversacion) return;
   try {
-    estado.eventos = await api("/api/salas/" + estado.salaActual.id + "/eventos");
+    estado.eventos = await api(rutaConversacion("eventos")) || [];
   } catch (e) {
     estado.eventos = [];
-    toast(e.message);
+    if (e.status !== 401) toast(e.message);
   }
   pintarEventos();
+}
+
+/** Descifra mi copia de un evento; null si no se pudo. */
+async function descifrarEvento(evento) {
+  if (!evento || !evento.iv || !evento.ciphertext) return null;
+  let contexto;
+  if (evento.sala_id != null) {
+    contexto = "evento:sala:" + evento.sala_id;
+  } else if (evento.dm_con != null) {
+    contexto = "evento:dm:" + Math.min(estado.usuario.id, evento.dm_con) +
+      ":" + Math.max(estado.usuario.id, evento.dm_con);
+  } else {
+    contexto = contextoEventos();
+  }
+  const autorId = evento.creado_por;
+  const candidatas = autorId === estado.usuario.id
+    ? [estado.miClavePublica]
+    : clavesConocidasDe(autorId);
+  const conv = estado.conversacion;
+  if (conv && autorId !== estado.usuario.id) {
+    const conocido = conv.modo === "sala"
+      ? conv.miembros.find((m) => m.id === autorId)
+      : (conv.amigo.id === autorId ? conv.amigo : null);
+    if (conocido && conocido.clave_publica &&
+        !candidatas.includes(conocido.clave_publica)) {
+      candidatas.unshift(conocido.clave_publica);
+    }
+  }
+  for (const claveAutor of candidatas) {
+    if (!claveAutor) continue;
+    try {
+      const plano = await Cripto.descifrarCopia(
+        { iv: evento.iv, ciphertext: evento.ciphertext },
+        claveAutor, contexto, autorId, estado.usuario.id);
+      return JSON.parse(plano);
+    } catch { /* probar la siguiente clave conocida */ }
+  }
+  return null;
 }
 
 function cuandoEs(iso) {
@@ -478,30 +1464,37 @@ function cuandoEs(iso) {
   return texto + " · en " + Math.round(horas / 24) + " días";
 }
 
-function pintarEventos() {
+async function pintarEventos() {
+  const convAlPintar = estado.conversacion;
   const lista = $("lista-eventos");
-  lista.replaceChildren();
   const ordenados = [...estado.eventos].sort(
     (a, b) => new Date(a.fecha_hora) - new Date(b.fecha_hora));
-  $("eventos-vacio").hidden = ordenados.length > 0;
-  const ahora = new Date();
+  // Descifrar todo antes de pintar para no reordenar la lista a mitad.
+  const descifrados = [];
   for (const evento of ordenados) {
+    descifrados.push({ evento, plano: await descifrarEvento(evento) });
+  }
+  if (estado.conversacion !== convAlPintar) return;
+  lista.replaceChildren();
+  $("eventos-vacio").hidden = descifrados.length > 0;
+  const ahora = new Date();
+  for (const { evento, plano } of descifrados) {
     const li = el("li", new Date(evento.fecha_hora) < ahora ? "pasado" : "");
     const info = el("div", "evento-info");
-    info.appendChild(el("div", "titulo", evento.titulo));
+    info.appendChild(el("div", "titulo",
+      plano ? plano.titulo : "🔒 Evento cifrado"));
     info.appendChild(el("div", "cuando", cuandoEs(evento.fecha_hora)));
-    if (evento.descripcion) info.appendChild(el("div", "descripcion", evento.descripcion));
+    if (plano && plano.descripcion) {
+      info.appendChild(el("div", "descripcion", plano.descripcion));
+    } else if (!plano) {
+      info.appendChild(el("div", "descripcion",
+        "No se pudo descifrar (clave distinta)."));
+    }
     li.appendChild(info);
-    // Botón borrar solo en eventos propios. El campo de autor puede venir
-    // como creador_id o autor_id según el servidor; si no viene ninguno se
-    // muestra igual y el servidor decide (403 si no es tuyo).
-    const dueno = evento.creado_por != null ? evento.creado_por
-      : (evento.creador_id != null ? evento.creador_id : evento.autor_id);
-    if (dueno == null || (estado.usuario && dueno === estado.usuario.id)) {
-      const btn = el("button", "btn fantasma", "🗑");
-      btn.type = "button";
+    if (evento.creado_por === estado.usuario.id) {
+      const btn = boton("🗑", "fantasma", () =>
+        borrarEvento(evento, plano ? plano.titulo : "evento cifrado"));
       btn.title = "Borrar evento";
-      btn.addEventListener("click", () => borrarEvento(evento));
       li.appendChild(btn);
     }
     lista.appendChild(li);
@@ -510,26 +1503,29 @@ function pintarEventos() {
 
 async function crearEvento(evento) {
   evento.preventDefault();
-  if (!estado.salaActual) return;
+  if (!estado.conversacion) return;
   const titulo = $("evento-titulo").value.trim();
   const descripcion = $("evento-descripcion").value.trim();
   const fechaLocal = $("evento-fecha").value; // "YYYY-MM-DDTHH:mm" local
   if (!titulo || !fechaLocal) return;
   try {
-    await api("/api/salas/" + estado.salaActual.id + "/eventos", {
+    const destinatarios = await obtenerDestinatarios();
+    const copias = await Cripto.cifrarParaDestinatarios(
+      JSON.stringify({ titulo, descripcion }), destinatarios, contextoEventos());
+    await api(rutaConversacion("eventos"), {
       method: "POST",
-      body: { titulo, descripcion, fecha_hora: new Date(fechaLocal).toISOString() },
+      body: { fecha_hora: new Date(fechaLocal).toISOString(), copias },
     });
     $("form-evento").reset();
-    await cargarEventos(); // el WS {tipo:"evento"} también refresca a los demás
+    await cargarEventos(); // el WS {tipo:"evento"} también refresca al otro
     toast("Evento agendado: " + titulo);
   } catch (e) {
     toast(e.message);
   }
 }
 
-async function borrarEvento(evento) {
-  if (!confirm("¿Borrar el evento «" + evento.titulo + "»?")) return;
+async function borrarEvento(evento, titulo) {
+  if (!confirm("¿Borrar el evento «" + titulo + "»?")) return;
   try {
     await api("/api/eventos/" + evento.id, { method: "DELETE" });
     estado.eventos = estado.eventos.filter((e) => e.id !== evento.id);
@@ -539,18 +1535,24 @@ async function borrarEvento(evento) {
   }
 }
 
-function avisarRecordatorio(evento) {
-  const titulo = evento && evento.titulo ? evento.titulo : "Evento";
+async function avisarRecordatorio(evento) {
+  const plano = evento ? await descifrarEvento(evento) : null;
+  const titulo = plano && plano.titulo ? plano.titulo : "Evento";
   const cuando = evento && evento.fecha_hora ? cuandoEs(evento.fecha_hora) : "";
   toast("🔔 Recordatorio: " + titulo + (cuando ? " (" + cuando + ")" : ""), "recordatorio");
   if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
   if ("Notification" in window && Notification.permission === "granted") {
-    new Notification("🔔 " + titulo, { body: cuando || "Recordatorio de tu sala" });
+    new Notification("🔔 " + titulo, { body: cuando || "Recordatorio de tu conversación" });
   }
-  if (estado.salaActual && evento && evento.sala_id === estado.salaActual.id) cargarEventos();
+  const conv = estado.conversacion;
+  if (conv && evento &&
+      ((conv.modo === "sala" && evento.sala_id === conv.sala.id) ||
+       (conv.modo === "dm" && evento.dm_con === conv.amigo.id))) {
+    cargarEventos();
+  }
 }
 
-// ───────────────────────── Presencia ─────────────────────────
+// ───────────────────────── Presencia (grupo) ─────────────────────────
 
 function pintarPresencia() {
   const otros = estado.presencia.filter((u) => !estado.usuario || u.id !== estado.usuario.id);
@@ -561,6 +1563,7 @@ function pintarPresencia() {
   const lista = $("lista-presencia");
   lista.replaceChildren();
   $("presencia-vacio").hidden = otros.length > 0;
+  const conv = estado.conversacion;
   for (const usuario of otros) {
     const li = el("li");
     li.appendChild(el("span", "presencia-punto"));
@@ -568,10 +1571,9 @@ function pintarPresencia() {
     info.appendChild(el("div", "nombre", usuario.nombre));
     info.appendChild(el("div", "mini", "En línea"));
     li.appendChild(info);
-    const btn = el("button", "btn primario", "📞 Llamar");
-    btn.type = "button";
+    const btn = boton("📞 Llamar", "primario", () =>
+      iniciarLlamada(usuario, conv && conv.modo === "sala" ? conv.sala.id : null));
     btn.disabled = llamada.estado !== "libre";
-    btn.addEventListener("click", () => iniciarLlamada(usuario));
     li.appendChild(btn);
     lista.appendChild(li);
   }
@@ -579,13 +1581,15 @@ function pintarPresencia() {
 
 // ───────────────────────── Llamada de audio WebRTC 1 a 1 ─────────────────────────
 //
-// Señalización por el mismo WebSocket: {tipo:"senal", sala_id, para, datos}
-// con datos = {clase: "invitacion"|"aceptar"|"rechazar"|"colgar"|
-//              "offer"|"answer"|"ice", sdp?, candidate?}.
+// Señalización por el mismo WebSocket, solo entre amigos:
+// {tipo:"senal", para, sala_id, datos} con sala_id = grupo desde el que se
+// llama o null si es desde Amigos/DM. datos = {clase: "invitacion"|
+// "aceptar"|"rechazar"|"colgar"|"offer"|"answer"|"ice", sdp?, candidate?}.
 //
 // Flujo: quien llama manda "invitacion" → el otro acepta ("aceptar") →
 // quien llamó crea la oferta SDP ("offer") → el otro responde ("answer") →
 // ambos intercambian candidatos ICE ("ice") hasta conectar el audio.
+// El audio va cifrado por WebRTC (DTLS-SRTP) entre los dos dispositivos.
 //
 // STUN público de Google: basta para descubrir la IP pública en la mayoría
 // de redes domésticas. OJO: entre redes distintas con NAT simétrico / CGNAT
@@ -616,7 +1620,7 @@ const llamada = {
 };
 
 function enviarSenal(para, datos) {
-  enviarWS({ tipo: "senal", sala_id: llamada.salaId, para, datos });
+  enviarWS({ tipo: "senal", para, sala_id: llamada.salaId, datos });
 }
 
 /*
@@ -674,10 +1678,10 @@ async function aplicarCandidatosPendientes() {
   }
 }
 
-// ── Saliente ──
+// ── Saliente (desde Amigos, DM o presencia del grupo) ──
 
-async function iniciarLlamada(usuario) {
-  if (llamada.estado !== "libre" || !estado.salaActual) return;
+async function iniciarLlamada(usuario, salaId) {
+  if (llamada.estado !== "libre") return;
   try {
     llamada.streamLocal = await obtenerMicrofono();
   } catch {
@@ -687,7 +1691,7 @@ async function iniciarLlamada(usuario) {
   llamada.estado = "llamando";
   llamada.parId = usuario.id;
   llamada.parNombre = usuario.nombre;
-  llamada.salaId = estado.salaActual.id;
+  llamada.salaId = salaId != null ? salaId : null;
   mostrarPantallaLlamada("Llamando…");
   enviarSenal(usuario.id, { clase: "invitacion" });
   llamada.temporizador = setTimeout(() => {
@@ -695,6 +1699,8 @@ async function iniciarLlamada(usuario) {
     terminarLlamada(true);
   }, 45000);
   pintarPresencia();
+  pintarAmigos();
+  actualizarBotonLlamarDM();
 }
 
 // ── Entrante ──
@@ -702,13 +1708,13 @@ async function iniciarLlamada(usuario) {
 function llamadaEntrante(de, deNombre, salaId) {
   if (llamada.estado !== "libre") {
     // Ocupado: rechazar automáticamente sin interrumpir la llamada actual.
-    enviarWS({ tipo: "senal", sala_id: salaId, para: de, datos: { clase: "rechazar" } });
+    enviarWS({ tipo: "senal", para: de, sala_id: salaId, datos: { clase: "rechazar" } });
     return;
   }
   llamada.estado = "entrante";
   llamada.parId = de;
   llamada.parNombre = deNombre || "Alguien";
-  llamada.salaId = salaId;
+  llamada.salaId = salaId != null ? salaId : null;
   $("entrante-nombre").textContent = llamada.parNombre;
   $("modal-entrante").hidden = false;
   if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
@@ -862,6 +1868,8 @@ function limpiarLlamada() {
     temporizador: null, inicio: null, intervaloDuracion: null,
   });
   pintarPresencia();
+  pintarAmigos();
+  actualizarBotonLlamarDM();
 }
 
 // ───────────────────────── Arranque ─────────────────────────
@@ -871,29 +1879,39 @@ function iniciar() {
   $("tab-login").addEventListener("click", () => ponerModoAuth("login"));
   $("tab-registro").addEventListener("click", () => ponerModoAuth("registro"));
   $("form-auth").addEventListener("submit", enviarAuth);
+  $("btn-comprobar-estado").addEventListener("click", comprobarEstado);
+  $("btn-salir-espera").addEventListener("click", cerrarSesion);
   $("btn-salir").addEventListener("click", cerrarSesion);
-  $("form-crear-sala").addEventListener("submit", crearSala);
-  $("form-unirse").addEventListener("submit", unirseSala);
-  $("btn-volver").addEventListener("click", () => {
-    estado.salaActual = null;
-    mostrarVista("salas");
-    cargarSalas();
-  });
+  document.querySelectorAll(".nav-btn").forEach((b) =>
+    b.addEventListener("click", () => cambiarSeccion(b.dataset.seccion)));
+  $("form-crear-grupo").addEventListener("submit", crearGrupo);
+  $("form-unirse-grupo").addEventListener("submit", unirseGrupo);
+  $("form-buscar-amigo").addEventListener("submit", buscarAmigo);
+  $("btn-copiar-id").addEventListener("click", () =>
+    copiarTexto(estado.usuario.codigo_publico, "Tu ID"));
+  $("btn-generar-invitacion").addEventListener("click", generarInvitacion);
+  $("btn-volver").addEventListener("click", volverAChats);
   $("btn-copiar-codigo-sala").addEventListener("click", () => {
-    if (estado.salaActual) copiarTexto(estado.salaActual.codigo);
+    const conv = estado.conversacion;
+    if (conv && conv.modo === "sala") copiarTexto(conv.sala.codigo, "Código del grupo");
+  });
+  $("btn-llamar-dm").addEventListener("click", () => {
+    const conv = estado.conversacion;
+    if (conv && conv.modo === "dm") iniciarLlamada(conv.amigo, null);
   });
   document.querySelectorAll(".pestana").forEach((b) =>
     b.addEventListener("click", () => cambiarPanel(b.dataset.panel)));
   $("form-mensaje").addEventListener("submit", enviarTexto);
   $("input-archivo").addEventListener("change", subirArchivo);
   $("form-evento").addEventListener("submit", crearEvento);
+  $("btn-cerrar-visor").addEventListener("click", cerrarVisor);
   $("btn-aceptar").addEventListener("click", aceptarLlamada);
   $("btn-rechazar").addEventListener("click", rechazarLlamada);
   $("btn-colgar").addEventListener("click", () => terminarLlamada(true));
   $("btn-mute").addEventListener("click", alternarMute);
 
   if (estado.token && estado.usuario) {
-    entrarApp(); // sesión guardada; si el token ya no vale, api() cierra sesión
+    entrarApp(); // sesión guardada; /api/yo valida estado y token
   } else {
     mostrarVista("auth");
   }

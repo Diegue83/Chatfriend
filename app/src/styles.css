@@ -1,4 +1,4 @@
-/* Mensajería — tema oscuro, móvil primero, sin frameworks. */
+/* Chatfriend — tema oscuro, móvil primero, sin frameworks. */
 
 :root {
   --fondo: #0f1115;
@@ -12,6 +12,7 @@
   --propio: #2b4a8f;
   --peligro: #d64545;
   --exito: #2e9e5b;
+  --aviso: #ffb84d;
   --radio: 14px;
 }
 
@@ -66,26 +67,37 @@ input[type="datetime-local"] { color-scheme: dark; }
 .btn.fantasma { background: transparent; border-color: transparent; color: var(--acento); }
 .btn.ancho { width: 100%; }
 .btn.icono { padding: 0.7em 0.9em; font-size: 1.05rem; line-height: 1; }
+.btn.pequeno { padding: 0.45em 0.8em; font-size: 0.85rem; }
 .btn:disabled { opacity: 0.5; cursor: default; }
 
 .fila { display: flex; gap: 0.6em; align-items: center; }
 .fila input { flex: 1; margin-top: 0; }
 .fila.centrado { justify-content: center; margin-top: 1.2em; }
+.fila.acciones { flex-wrap: wrap; margin-top: 0.6em; }
 
 .mini { color: var(--texto-suave); font-size: 0.82rem; margin: 0.2em 0; }
 .error { color: #ff8a8a; font-size: 0.9rem; }
 .vacio { color: var(--texto-suave); text-align: center; padding: 2em 1em; }
+.nota { color: var(--texto-suave); font-size: 0.82rem; line-height: 1.45; }
+.centrado { text-align: center; }
+.aviso-clave { color: var(--aviso); font-size: 0.85rem; margin-top: 0.4em; }
 
 /* ── Vistas ─────────────────────────────────────────────── */
 .vista { height: 100dvh; display: flex; flex-direction: column; }
 .contenido { overflow-y: auto; padding: 1em; max-width: 640px; width: 100%; margin: 0 auto; }
+.panel-principal { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.panel-principal .contenido { flex: 1; }
 
-/* ── Auth ───────────────────────────────────────────────── */
-#vista-auth { align-items: center; justify-content: center; padding: 1.2em; overflow-y: auto; }
+/* ── Auth / espera ──────────────────────────────────────── */
+#vista-auth, #vista-espera {
+  align-items: center; justify-content: center; padding: 1.2em; overflow-y: auto;
+}
 .auth-caja { width: 100%; max-width: 380px; }
 .logo { font-size: 3rem; text-align: center; }
 .auth-caja h1, .subtitulo { text-align: center; }
-.subtitulo { color: var(--texto-suave); margin: 0 0 1.4em; }
+.subtitulo { color: var(--texto-suave); margin: 0 0 1.4em; line-height: 1.5; }
+#vista-espera .btn { margin-top: 0.6em; }
+#espera-codigo { color: var(--acento); letter-spacing: 0.08em; }
 
 .segmentado {
   display: flex; background: var(--fondo-2); border: 1px solid var(--borde);
@@ -107,8 +119,25 @@ input[type="datetime-local"] { color-scheme: dark; }
 .barra-titulo h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .barra-acciones { margin-left: auto; display: flex; align-items: center; gap: 0.4em; }
 
-.punto { width: 10px; height: 10px; border-radius: 50%; background: var(--peligro); }
+.punto { width: 10px; height: 10px; border-radius: 50%; background: var(--peligro); flex: none; }
 .punto.ok { background: var(--exito); }
+
+/* ── Navegación principal (abajo, móvil primero) ─────────── */
+.nav-principal {
+  display: flex; background: var(--fondo-2); border-top: 1px solid var(--borde);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.nav-btn {
+  flex: 1; padding: 0.55em 0.2em 0.7em; background: transparent; border: 0;
+  color: var(--texto-suave); font-size: 0.8rem; cursor: pointer;
+  display: flex; flex-direction: column; align-items: center; gap: 0.15em;
+  position: relative;
+}
+.nav-btn.activa { color: var(--acento); }
+.nav-icono { font-size: 1.3rem; line-height: 1; }
+.nav-btn .insignia {
+  position: absolute; top: 0.35em; right: calc(50% - 1.9em);
+}
 
 /* ── Tarjetas y listas ──────────────────────────────────── */
 .tarjeta {
@@ -120,16 +149,20 @@ input[type="datetime-local"] { color-scheme: dark; }
 .codigo-caja code {
   flex: 1; font-size: 1.15rem; letter-spacing: 0.12em; text-align: center;
   background: var(--fondo); padding: 0.5em; border-radius: 10px; user-select: all;
+  overflow-wrap: anywhere;
 }
 
-.lista-salas, .lista-eventos, .lista-presencia { list-style: none; margin: 0; padding: 0; }
-.lista-salas li, .lista-presencia li {
+.lista-conversaciones, .lista-eventos, .lista-presencia, .lista-personas {
+  list-style: none; margin: 0; padding: 0;
+}
+.lista-conversaciones li, .lista-presencia li, .lista-personas li {
   display: flex; align-items: center; gap: 0.8em;
   background: var(--fondo-2); border: 1px solid var(--borde);
   border-radius: var(--radio); padding: 0.9em 1em; margin-bottom: 0.6em;
 }
-.lista-salas li { cursor: pointer; }
-.lista-salas li:active { background: var(--fondo-3); }
+.lista-conversaciones li { cursor: pointer; }
+.lista-conversaciones li:active { background: var(--fondo-3); }
+.lista-personas li { align-items: flex-start; flex-wrap: wrap; }
 .sala-avatar {
   width: 44px; height: 44px; flex: none; border-radius: 50%;
   background: linear-gradient(135deg, var(--acento), #9a6cff);
@@ -138,7 +171,36 @@ input[type="datetime-local"] { color-scheme: dark; }
 }
 .sala-info { flex: 1; min-width: 0; }
 .sala-info .nombre { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.presencia-punto { width: 9px; height: 9px; border-radius: 50%; background: var(--exito); flex: none; }
+.presencia-punto { width: 9px; height: 9px; border-radius: 50%; background: var(--exito); flex: none; margin-top: 0.45em; }
+.presencia-punto.apagado { background: var(--borde); }
+.persona-acciones { display: flex; gap: 0.5em; flex-wrap: wrap; width: 100%; }
+
+/* ── Perfil / huellas ───────────────────────────────────── */
+.id-grande {
+  font-size: 1.9rem; font-weight: 800; letter-spacing: 0.14em;
+  color: var(--acento); margin: 0.25em 0 0.6em; user-select: all;
+}
+.huella {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.92rem; letter-spacing: 0.04em; line-height: 1.7;
+  overflow-wrap: anywhere; user-select: all;
+  background: var(--fondo); border-radius: 10px; padding: 0.7em 0.9em;
+}
+.huella-corta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem; color: var(--texto-suave); overflow-wrap: anywhere;
+}
+
+/* ── Chips de estado (admin / relaciones) ───────────────── */
+.chip {
+  display: inline-block; font-size: 0.72rem; font-weight: 700;
+  padding: 0.15em 0.6em; border-radius: 999px; vertical-align: middle;
+  background: var(--fondo-3); color: var(--texto-suave); border: 1px solid var(--borde);
+}
+.chip.aprobado { color: #7fe0a8; border-color: var(--exito); }
+.chip.pendiente { color: var(--aviso); border-color: var(--aviso); }
+.chip.rechazado, .chip.desactivado { color: #ff8a8a; border-color: var(--peligro); }
+.chip.admin { color: var(--acento); border-color: var(--acento); }
 
 /* ── Pestañas de la sala ────────────────────────────────── */
 .pestanas { display: flex; background: var(--fondo-2); border-bottom: 1px solid var(--borde); }
@@ -157,6 +219,10 @@ input[type="datetime-local"] { color-scheme: dark; }
 .panel .contenido { flex: 1; }
 
 /* ── Chat ───────────────────────────────────────────────── */
+.nota-cifrado {
+  text-align: center; color: var(--texto-suave); font-size: 0.78rem;
+  margin: 0; padding: 0.55em 1em 0;
+}
 .mensajes {
   flex: 1; overflow-y: auto; padding: 1em;
   display: flex; flex-direction: column; gap: 0.45em;
@@ -171,12 +237,22 @@ input[type="datetime-local"] { color-scheme: dark; }
 .mensaje .autor { font-size: 0.75rem; font-weight: 700; color: var(--acento); margin-bottom: 0.15em; }
 .mensaje.propio .autor { display: none; }
 .mensaje .texto { white-space: pre-wrap; }
+.mensaje .texto.no-descifrado { color: var(--texto-suave); font-style: italic; }
 .mensaje .hora { font-size: 0.68rem; color: var(--texto-suave); text-align: right; margin-top: 0.25em; }
-.mensaje img, .mensaje video {
-  display: block; max-width: 100%; max-height: 320px;
-  border-radius: 10px; margin-bottom: 0.35em; background: #000;
+
+/* Tarjeta de foto/video cifrado: sin vista previa ni descarga, solo «Ver». */
+.tarjeta-archivo {
+  display: flex; align-items: center; gap: 0.8em;
+  background: rgba(0, 0, 0, 0.25); border: 1px solid var(--borde);
+  border-radius: 12px; padding: 0.7em 0.8em; min-width: 210px;
 }
-.mensaje .descargar { font-size: 0.8rem; color: var(--acento); text-decoration: none; }
+.tarjeta-archivo .icono-archivo { font-size: 1.7rem; line-height: 1; }
+.tarjeta-archivo .info-archivo { flex: 1; min-width: 0; }
+.tarjeta-archivo .titulo-archivo { font-weight: 600; font-size: 0.92rem; }
+.tarjeta-archivo .nombre-archivo {
+  color: var(--texto-suave); font-size: 0.78rem;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 .composer {
   display: flex; gap: 0.5em; align-items: center;
@@ -201,6 +277,32 @@ input[type="datetime-local"] { color-scheme: dark; }
 .evento-info .cuando { color: var(--acento); font-size: 0.85rem; }
 .evento-info .descripcion { color: var(--texto-suave); font-size: 0.88rem; margin-top: 0.2em; }
 
+/* ── Visor interno de multimedia cifrada ────────────────── */
+.visor {
+  position: fixed; inset: 0; z-index: 55; background: #000;
+  display: flex; flex-direction: column;
+}
+.visor-barra {
+  display: flex; align-items: center; gap: 0.6em;
+  padding: calc(0.5em + env(safe-area-inset-top)) 0.8em 0.5em;
+}
+.visor-barra .mini { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.visor-media {
+  flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+  padding: 0.5em;
+}
+.visor-media img, .visor-media video {
+  max-width: 100%; max-height: 100%; border-radius: 8px; background: #000;
+  /* Disuasión (no garantía): sin guardar por pulsación larga ni arrastrar. */
+  user-select: none; -webkit-user-select: none;
+  -webkit-touch-callout: none; -webkit-user-drag: none;
+}
+.visor-nota {
+  color: var(--texto-suave); font-size: 0.8rem; text-align: center;
+  margin: 0; padding: 0.6em 1.2em calc(0.8em + env(safe-area-inset-bottom));
+  line-height: 1.45;
+}
+
 /* ── Modales (llamada entrante / en curso) ──────────────── */
 .modal {
   position: fixed; inset: 0; z-index: 50;
@@ -218,6 +320,7 @@ input[type="datetime-local"] { color-scheme: dark; }
   display: flex; align-items: center; justify-content: center; font-size: 2.4rem;
   animation: pulso 1.6s ease-in-out infinite;
 }
+.avatar-grande.sin-pulso { animation: none; }
 @keyframes pulso {
   0%, 100% { box-shadow: 0 0 0 0 rgba(108, 140, 255, 0.45); }
   50% { box-shadow: 0 0 0 16px rgba(108, 140, 255, 0); }
@@ -237,5 +340,9 @@ input[type="datetime-local"] { color-scheme: dark; }
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
   animation: subir 0.25s ease-out;
 }
-.toast.recordatorio { border-color: #ffb84d; }
+.toast.recordatorio { border-color: var(--aviso); }
 @keyframes subir { from { opacity: 0; transform: translateY(10px); } }
+
+/* ── Lista de chats (DM + grupos) ───────────────────────── */
+.conv-meta { display: flex; flex-direction: column; align-items: flex-end; gap: 0.3em; flex: none; }
+.conv-hora { font-size: 0.72rem; color: var(--texto-suave); white-space: nowrap; }
