@@ -4,6 +4,60 @@
 //! por entidad pasándoles la conexión. Esa es la costura para cambiar de
 //! motor sin reescribir la aplicación.
 //!
+//! ## Modelo E2EE (cifrado extremo a extremo)
+//!
+//! El servidor NUNCA guarda texto plano de mensajes, archivos ni eventos:
+//!
+//! - `mensajes` solo guarda metadatos (sala o DM, autor, tipo, archivo,
+//!   fecha). El contenido vive en `copias_mensaje`: una fila por
+//!   destinatario con su `iv` + `ciphertext` (el cliente cifra una copia
+//!   para cada destinatario, incluida una para sí mismo). El servidor no
+//!   tiene ninguna clave privada y no puede descifrar nada.
+//! - `eventos` igual: metadatos (sala o DM, `fecha_hora`, creador) +
+//!   `copias_evento` con el título/descripción cifrados por destinatario.
+//!   El servidor solo usa `fecha_hora` para el recordatorio. Un evento
+//!   pertenece a una conversación: grupo (`sala_id`) o privada 1 a 1
+//!   (`dm_para`), nunca a ambas.
+//! - `archivos` guarda en disco un blob cifrado opaco (sin extensión ni
+//!   tipo); la clave del archivo, su mime y su nombre real viajan dentro
+//!   del plaintext de cada copia del mensaje tipo "archivo".
+//! - `usuarios.clave_publica` es la clave pública (JWK en JSON, como
+//!   string opaco) que cada cliente publica para que los demás le cifren.
+//!   La clave privada nunca sale del dispositivo del usuario.
+//!
+//! Lo que el servidor sí ve son metadatos: nombres de usuario y de sala,
+//! quién es amigo de quién, quién pertenece a qué sala, fechas, tamaños
+//! de archivo y claves públicas. Ver `servidor/README.md`.
+//!
+//! ## Acceso limitado
+//!
+//! - `usuarios.estado`: "pendiente" | "aprobado" | "rechazado" |
+//!   "desactivado". Solo los aprobados usan la app; el registro sin
+//!   invitación queda pendiente hasta que un admin lo aprueba.
+//! - `usuarios.codigo_publico`: ID compartible único tipo `CF-7K2QX9`
+//!   para buscarse y pedirse amistad. Inmutable.
+//! - `invitaciones_registro`: códigos de un solo uso que crea el admin;
+//!   registrarse con uno válido entra directo como aprobado.
+//! - `amistades`: solicitudes entre usuarios ("pendiente" | "aceptada";
+//!   rechazar borra la fila, así se puede volver a pedir). Solo los
+//!   amigos aceptados pueden DM, llamarse y verse en línea.
+//!
+//! ## Migración desde el prototipo (pre-despliegue)
+//!
+//! `crear_esquema` detecta con `PRAGMA table_info` una BD del prototipo:
+//!
+//! - A `usuarios` le añade las columnas que falten
+//!   (`codigo_publico`, `estado`, `es_admin`, `clave_publica`), rellena
+//!   un `codigo_publico` único para cada usuario existente, deja a los
+//!   usuarios previos como `estado='aprobado'` y, si la columna
+//!   `es_admin` es nueva, promueve al primer usuario (menor id) a admin.
+//! - Las tablas viejas `mensajes`/`eventos` guardaban texto plano: si se
+//!   detectan (columnas `texto`/`archivo_url` o `titulo`/`descripcion`),
+//!   se ELIMINAN con su historial en claro y se crean las nuevas
+//!   cifradas. Es un proyecto pre-despliegue: ese historial se pierde a
+//!   propósito, porque no se puede cifrar retroactivamente sin las
+//!   claves de los clientes.
+//!
 //! ## Migración futura a Postgres (p. ej. en Render, donde el disco es efímero)
 //!
 //! Hoy: SQLite vía rusqlite, una conexión tras un `Mutex` en `AppState`.
@@ -17,11 +71,13 @@
 //! - Placeholders: `?1, ?2, ...` (SQLite) -> `$1, $2, ...` (Postgres).
 //!   Por eso aquí se usa SQL estándar portable: `LOWER(...)` para comparar
 //!   nombres sin distinguir mayúsculas (en vez de `COLLATE NOCASE`),
-//!   subconsultas `EXISTS`, joins y `ORDER BY` comunes.
+//!   subconsultas `EXISTS`, joins y `ORDER BY` comunes. La migración con
+//!   `PRAGMA table_info` / `ALTER TABLE` es específica de SQLite y
+//!   desaparecería (en Postgres se usaría una herramienta de migraciones).
 //! - Esquema: `INTEGER PRIMARY KEY AUTOINCREMENT` -> `BIGINT GENERATED
-//!   ALWAYS AS IDENTITY` (o `BIGSERIAL`); los `PRAGMA` desaparecen;
-//!   `avisado INTEGER 0/1` -> `BOOLEAN`; para unicidad de nombre sin
-//!   distinguir mayúsculas, índice único sobre `LOWER(nombre)`.
+//!   ALWAYS AS IDENTITY` (o `BIGSERIAL`); `es_admin`/`avisado`
+//!   `INTEGER 0/1` -> `BOOLEAN`; para unicidad de nombre sin distinguir
+//!   mayúsculas, índice único sobre `LOWER(nombre)`.
 //! - Ids generados: `last_insert_rowid()` -> cláusula `RETURNING id` en
 //!   el `INSERT`. Ya está encapsulado dentro de cada función `crear_*` /
 //!   `insertar_*`, así que fuera de aquí nadie lo nota.
@@ -31,13 +87,29 @@
 //!   en vez de `DATABASE_PATH`.
 
 use chrono::Utc;
+use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Error de la capa de datos. Al migrar a Postgres sería `sqlx::Error`;
 /// `main.rs` solo lo convierte a respuesta 500, sin mirar su interior.
 pub type DbError = rusqlite::Error;
 pub type DbResult<T> = Result<T, DbError>;
+
+/// Alfabeto sin caracteres ambiguos (0/O, 1/I/L) para códigos legibles.
+pub const ALFABETO_CODIGO: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+/// Código aleatorio de `longitud` caracteres del alfabeto sin ambiguos.
+pub fn generar_codigo_aleatorio(longitud: usize) -> String {
+    let mut rng = rand::thread_rng();
+    (0..longitud)
+        .map(|_| ALFABETO_CODIGO[rng.gen_range(0..ALFABETO_CODIGO.len())] as char)
+        .collect()
+}
+
+fn ahora_iso() -> String {
+    Utc::now().to_rfc3339()
+}
 
 // ---------------------------------------------------------------------------
 // Entidades (también son el formato JSON de la API)
@@ -47,47 +119,136 @@ pub type DbResult<T> = Result<T, DbError>;
 pub struct Usuario {
     pub id: i64,
     pub nombre: String,
+    /// ID público compartible, tipo `CF-7K2QX9`. Único e inmutable.
+    pub codigo_publico: String,
+    /// "pendiente" | "aprobado" | "rechazado" | "desactivado"
+    pub estado: String,
+    pub es_admin: bool,
+    /// JWK en JSON como string opaco; `null` si aún no la publica.
+    pub clave_publica: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct Sala {
     pub id: i64,
     pub nombre: String,
     pub codigo: String,
 }
 
-#[derive(Serialize)]
-pub struct Mensaje {
+/// Una copia cifrada para un destinatario concreto. Es lo que el cliente
+/// manda en el array `copias` y lo que se guarda tal cual: el servidor no
+/// puede descifrar `ciphertext` ni necesita saber qué contiene.
+#[derive(Deserialize, Clone)]
+pub struct CopiaEntrada {
+    pub destinatario_id: i64,
+    pub iv: String,
+    pub ciphertext: String,
+}
+
+/// Mensaje cifrado tal como lo ve UN destinatario: lleva SU copia
+/// (`iv`/`ciphertext`), nunca la de otro. En DM, `dm_con` es el id del
+/// otro usuario desde el punto de vista de quien lo recibe; en sala es
+/// `null` y manda `sala_id`.
+#[derive(Serialize, Clone)]
+pub struct MensajeCifrado {
     pub id: i64,
-    pub sala_id: i64,
+    pub sala_id: Option<i64>,
+    pub dm_con: Option<i64>,
     pub autor_id: i64,
     pub autor_nombre: String,
-    /// Texto del mensaje; cadena vacía cuando es un archivo.
-    pub texto: String,
-    pub archivo_url: Option<String>,
-    /// "foto" | "video" | null
-    pub archivo_tipo: Option<String>,
+    /// "texto" | "archivo"
+    pub tipo: String,
+    pub archivo_id: Option<i64>,
+    pub iv: String,
+    pub ciphertext: String,
     pub creado_en: String,
 }
 
-#[derive(Serialize)]
-pub struct Evento {
+/// Evento cifrado tal como lo ve UN destinatario (su copia). El servidor
+/// solo conoce `fecha_hora` y la conversación; título/descripción van
+/// cifrados. En grupo manda `sala_id` y `dm_con` es null; en DM,
+/// `sala_id` es null y `dm_con` es el otro usuario para quien lo recibe.
+#[derive(Serialize, Clone)]
+pub struct EventoCifrado {
     pub id: i64,
-    pub sala_id: i64,
-    pub titulo: String,
-    pub descripcion: String,
+    pub sala_id: Option<i64>,
+    pub dm_con: Option<i64>,
+    pub fecha_hora: String,
+    pub creado_por: i64,
+    pub creado_en: String,
+    pub iv: String,
+    pub ciphertext: String,
+}
+
+/// Metadatos de un evento sin copia (uso interno: borrado y recordatorios).
+#[derive(Clone)]
+pub struct EventoBase {
+    pub id: i64,
+    pub sala_id: Option<i64>,
+    pub dm_para: Option<i64>,
     pub fecha_hora: String,
     pub creado_por: i64,
     pub creado_en: String,
 }
 
-fn ahora_iso() -> String {
-    Utc::now().to_rfc3339()
+/// Una conversación en la lista propia del usuario (uso interno:
+/// `main.rs` añade `en_linea` en los DM y serializa). En DM, `id` es el
+/// usuario_id del amigo y `codigo` es null; en grupo, `id` es el
+/// sala_id y `codigo_publico` es null.
+#[derive(Clone)]
+pub struct Conversacion {
+    /// "dm" | "grupo"
+    pub tipo: String,
+    pub id: i64,
+    pub nombre: String,
+    pub codigo: Option<String>,
+    pub codigo_publico: Option<String>,
+    pub ultimo_mensaje_en: Option<String>,
+}
+
+/// Metadatos de un archivo cifrado (uso interno; el blob en disco es
+/// ciphertext opaco y `nombre_disco` es aleatorio, sin extensión útil).
+/// Algunos campos aún no se leen: quedan para administración/limpieza.
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct Archivo {
+    pub id: i64,
+    pub autor_id: i64,
+    pub sala_id: Option<i64>,
+    pub dm_para: Option<i64>,
+    pub nombre_disco: String,
+    pub tamano: i64,
+    pub creado_en: String,
+}
+
+/// Solicitud de amistad tal como se lista en `GET /api/amigos`.
+#[derive(Serialize, Clone)]
+pub struct SolicitudConUsuario {
+    pub solicitud_id: i64,
+    pub usuario: Usuario,
+}
+
+/// Fila de `amistades` (uso interno).
+#[derive(Clone)]
+pub struct Amistad {
+    pub id: i64,
+    pub solicitante_id: i64,
+    pub destinatario_id: i64,
+    /// "pendiente" | "aceptada"
+    pub estado: String,
 }
 
 // ---------------------------------------------------------------------------
-// Esquema
+// Esquema y migración
 // ---------------------------------------------------------------------------
+
+/// Columnas de una tabla según `PRAGMA table_info`; vacío si no existe.
+/// `tabla` siempre es un literal interno, nunca entrada del usuario.
+fn columnas_tabla(db: &Connection, tabla: &str) -> DbResult<Vec<String>> {
+    let mut stmt = db.prepare(&format!("PRAGMA table_info({tabla})"))?;
+    let filas = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    filas.collect()
+}
 
 pub fn crear_esquema(db: &Connection) -> DbResult<()> {
     db.execute_batch(
@@ -97,10 +258,14 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
         PRAGMA busy_timeout = 5000;
 
         CREATE TABLE IF NOT EXISTS usuarios (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            nombre     TEXT NOT NULL UNIQUE,
-            clave_hash TEXT NOT NULL,
-            creado_en  TEXT NOT NULL
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            nombre         TEXT NOT NULL UNIQUE,
+            clave_hash     TEXT NOT NULL,
+            codigo_publico TEXT,
+            estado         TEXT NOT NULL DEFAULT 'pendiente',
+            es_admin       INTEGER NOT NULL DEFAULT 0,
+            clave_publica  TEXT,
+            creado_en      TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS sesiones (
@@ -122,31 +287,181 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
             usuario_id INTEGER NOT NULL REFERENCES usuarios(id),
             PRIMARY KEY (sala_id, usuario_id)
         );
+        ",
+    )?;
 
-        CREATE TABLE IF NOT EXISTS mensajes (
+    // --- Migración de `usuarios` del prototipo: añadir columnas que falten.
+    let columnas = columnas_tabla(db, "usuarios")?;
+    let tiene = |columna: &str| columnas.iter().any(|c| c == columna);
+    let es_admin_es_nueva = !tiene("es_admin");
+    if !tiene("codigo_publico") {
+        db.execute_batch("ALTER TABLE usuarios ADD COLUMN codigo_publico TEXT")?;
+    }
+    if !tiene("estado") {
+        // Los usuarios previos al control de acceso quedan aprobados.
+        db.execute_batch(
+            "ALTER TABLE usuarios ADD COLUMN estado TEXT NOT NULL DEFAULT 'aprobado'",
+        )?;
+    }
+    if es_admin_es_nueva {
+        db.execute_batch(
+            "ALTER TABLE usuarios ADD COLUMN es_admin INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    if !tiene("clave_publica") {
+        db.execute_batch("ALTER TABLE usuarios ADD COLUMN clave_publica TEXT")?;
+    }
+    // Rellenos defensivos por si una migración anterior quedó a medias.
+    db.execute_batch(
+        "
+        UPDATE usuarios SET estado = 'aprobado'
+         WHERE estado IS NULL OR estado = '';
+        UPDATE usuarios SET es_admin = 0 WHERE es_admin IS NULL;
+        ",
+    )?;
+
+    // codigo_publico único para cada usuario existente que no tenga.
+    let sin_codigo: Vec<i64> = {
+        let mut stmt = db.prepare(
+            "SELECT id FROM usuarios
+              WHERE codigo_publico IS NULL OR codigo_publico = ''",
+        )?;
+        let filas = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+        filas.collect::<DbResult<Vec<i64>>>()?
+    };
+    for usuario_id in sin_codigo {
+        let codigo = generar_codigo_publico_unico(db)?;
+        db.execute(
+            "UPDATE usuarios SET codigo_publico = ?1 WHERE id = ?2",
+            params![codigo, usuario_id],
+        )?;
+    }
+
+    // Si venimos del prototipo (columna es_admin recién creada) y ya había
+    // usuarios, el primero queda admin+aprobado: alguien tiene que poder
+    // aprobar/invitar, y en el prototipo todos entraban sin control.
+    if es_admin_es_nueva {
+        db.execute_batch(
+            "UPDATE usuarios SET es_admin = 1, estado = 'aprobado'
+              WHERE id = (SELECT MIN(id) FROM usuarios)",
+        )?;
+    }
+
+    // --- Tablas viejas en texto plano: se eliminan (ver cabecera del módulo).
+    let columnas_mensajes = columnas_tabla(db, "mensajes")?;
+    let mensajes_es_vieja = !columnas_mensajes.is_empty()
+        && (columnas_mensajes.iter().any(|c| {
+            c == "texto" || c == "archivo_url" || c == "archivo_tipo"
+        }) || !columnas_mensajes.iter().any(|c| c == "tipo")
+            || !columnas_mensajes.iter().any(|c| c == "dm_para"));
+    if mensajes_es_vieja {
+        // copias_mensaje/archivos solo existen junto a la tabla nueva; si
+        // la de mensajes es la vieja, cualquier resto es huérfano.
+        db.execute_batch(
+            "
+            DROP TABLE IF EXISTS copias_mensaje;
+            DROP TABLE IF EXISTS mensajes;
+            DROP TABLE IF EXISTS archivos;
+            ",
+        )?;
+    }
+    let columnas_eventos = columnas_tabla(db, "eventos")?;
+    let eventos_es_vieja = !columnas_eventos.is_empty()
+        && (columnas_eventos
+            .iter()
+            .any(|c| c == "titulo" || c == "descripcion")
+            || !columnas_eventos.iter().any(|c| c == "dm_para"));
+    if eventos_es_vieja {
+        db.execute_batch(
+            "
+            DROP TABLE IF EXISTS copias_evento;
+            DROP TABLE IF EXISTS eventos;
+            ",
+        )?;
+    }
+
+    db.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS invitaciones_registro (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            codigo     TEXT NOT NULL UNIQUE,
+            creada_por INTEGER NOT NULL REFERENCES usuarios(id),
+            usado_por  INTEGER REFERENCES usuarios(id),
+            creado_en  TEXT NOT NULL,
+            usado_en   TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS amistades (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            solicitante_id  INTEGER NOT NULL REFERENCES usuarios(id),
+            destinatario_id INTEGER NOT NULL REFERENCES usuarios(id),
+            estado          TEXT NOT NULL DEFAULT 'pendiente',
+            creado_en       TEXT NOT NULL,
+            UNIQUE (solicitante_id, destinatario_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS archivos (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
-            sala_id      INTEGER NOT NULL REFERENCES salas(id),
             autor_id     INTEGER NOT NULL REFERENCES usuarios(id),
-            texto        TEXT NOT NULL DEFAULT '',
-            archivo_url  TEXT,
-            archivo_tipo TEXT,
+            sala_id      INTEGER REFERENCES salas(id),
+            dm_para      INTEGER REFERENCES usuarios(id),
+            nombre_disco TEXT NOT NULL UNIQUE,
+            tamano       INTEGER NOT NULL,
             creado_en    TEXT NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS eventos (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            sala_id     INTEGER NOT NULL REFERENCES salas(id),
-            titulo      TEXT NOT NULL,
-            descripcion TEXT NOT NULL DEFAULT '',
-            fecha_hora  TEXT NOT NULL,
-            creado_por  INTEGER NOT NULL REFERENCES usuarios(id),
-            creado_en   TEXT NOT NULL,
-            avisado     INTEGER NOT NULL DEFAULT 0
+        CREATE TABLE IF NOT EXISTS mensajes (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            sala_id    INTEGER REFERENCES salas(id),
+            dm_para    INTEGER REFERENCES usuarios(id),
+            autor_id   INTEGER NOT NULL REFERENCES usuarios(id),
+            tipo       TEXT NOT NULL,
+            archivo_id INTEGER REFERENCES archivos(id),
+            creado_en  TEXT NOT NULL
         );
 
-        CREATE INDEX IF NOT EXISTS idx_mensajes_sala ON mensajes(sala_id, id);
-        CREATE INDEX IF NOT EXISTS idx_eventos_sala ON eventos(sala_id, fecha_hora);
+        CREATE TABLE IF NOT EXISTS copias_mensaje (
+            mensaje_id      INTEGER NOT NULL REFERENCES mensajes(id) ON DELETE CASCADE,
+            destinatario_id INTEGER NOT NULL REFERENCES usuarios(id),
+            iv              TEXT NOT NULL,
+            ciphertext      TEXT NOT NULL,
+            PRIMARY KEY (mensaje_id, destinatario_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS eventos (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            sala_id    INTEGER REFERENCES salas(id),
+            dm_para    INTEGER REFERENCES usuarios(id),
+            fecha_hora TEXT NOT NULL,
+            creado_por INTEGER NOT NULL REFERENCES usuarios(id),
+            creado_en  TEXT NOT NULL,
+            avisado    INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS copias_evento (
+            evento_id       INTEGER NOT NULL REFERENCES eventos(id) ON DELETE CASCADE,
+            destinatario_id INTEGER NOT NULL REFERENCES usuarios(id),
+            iv              TEXT NOT NULL,
+            ciphertext      TEXT NOT NULL,
+            PRIMARY KEY (evento_id, destinatario_id)
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_codigo_publico
+            ON usuarios(codigo_publico);
+        CREATE INDEX IF NOT EXISTS idx_sesiones_usuario ON sesiones(usuario_id);
         CREATE INDEX IF NOT EXISTS idx_miembros_usuario ON sala_miembros(usuario_id);
+        CREATE INDEX IF NOT EXISTS idx_amistades_solicitante
+            ON amistades(solicitante_id, estado);
+        CREATE INDEX IF NOT EXISTS idx_amistades_destinatario
+            ON amistades(destinatario_id, estado);
+        CREATE INDEX IF NOT EXISTS idx_mensajes_sala ON mensajes(sala_id, id);
+        CREATE INDEX IF NOT EXISTS idx_mensajes_dm
+            ON mensajes(autor_id, dm_para, id);
+        CREATE INDEX IF NOT EXISTS idx_copias_mensaje_destinatario
+            ON copias_mensaje(destinatario_id);
+        CREATE INDEX IF NOT EXISTS idx_eventos_sala ON eventos(sala_id, fecha_hora);
+        CREATE INDEX IF NOT EXISTS idx_copias_evento_destinatario
+            ON copias_evento(destinatario_id);
         ",
     )
 }
@@ -154,6 +469,25 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
 // ---------------------------------------------------------------------------
 // Usuarios y sesiones
 // ---------------------------------------------------------------------------
+
+/// Columnas de `Usuario` en orden fijo; `usuario_desde_fila` las lee así.
+/// Las consultas que unen con otras tablas deben anteponer el alias a cada
+/// columna conservando este orden (ver `amigos_de`).
+const COLUMNAS_USUARIO: &str =
+    "id, nombre, codigo_publico, estado, es_admin, clave_publica";
+
+fn usuario_desde_fila(row: &rusqlite::Row<'_>) -> rusqlite::Result<Usuario> {
+    Ok(Usuario {
+        id: row.get(0)?,
+        nombre: row.get(1)?,
+        // Tras la migración siempre hay código; el defecto solo protege
+        // ante una BD tocada a mano.
+        codigo_publico: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        estado: row.get(3)?,
+        es_admin: row.get::<_, i64>(4)? != 0,
+        clave_publica: row.get(5)?,
+    })
+}
 
 /// ¿Ya hay un usuario con ese nombre? (sin distinguir mayúsculas)
 pub fn nombre_en_uso(db: &Connection, nombre: &str) -> DbResult<bool> {
@@ -164,15 +498,51 @@ pub fn nombre_en_uso(db: &Connection, nombre: &str) -> DbResult<bool> {
     )
 }
 
-pub fn crear_usuario(db: &Connection, nombre: &str, clave_hash: &str) -> DbResult<Usuario> {
+pub fn contar_usuarios(db: &Connection) -> DbResult<i64> {
+    db.query_row("SELECT COUNT(*) FROM usuarios", [], |row| row.get(0))
+}
+
+pub fn codigo_publico_en_uso(db: &Connection, codigo: &str) -> DbResult<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM usuarios WHERE codigo_publico = ?1)",
+        params![codigo],
+        |row| row.get::<_, bool>(0),
+    )
+}
+
+/// Genera un `codigo_publico` tipo `CF-7K2QX9` que no esté en uso.
+pub fn generar_codigo_publico_unico(db: &Connection) -> DbResult<String> {
+    loop {
+        let codigo = format!("CF-{}", generar_codigo_aleatorio(6));
+        if !codigo_publico_en_uso(db, &codigo)? {
+            return Ok(codigo);
+        }
+    }
+}
+
+pub fn crear_usuario(
+    db: &Connection,
+    nombre: &str,
+    clave_hash: &str,
+    codigo_publico: &str,
+    estado: &str,
+    es_admin: bool,
+) -> DbResult<Usuario> {
     db.execute(
-        "INSERT INTO usuarios (nombre, clave_hash, creado_en) VALUES (?1, ?2, ?3)",
-        params![nombre, clave_hash, ahora_iso()],
+        "INSERT INTO usuarios
+             (nombre, clave_hash, codigo_publico, estado, es_admin, creado_en)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            nombre,
+            clave_hash,
+            codigo_publico,
+            estado,
+            es_admin as i64,
+            ahora_iso()
+        ],
     )?;
-    Ok(Usuario {
-        id: db.last_insert_rowid(),
-        nombre: nombre.to_owned(),
-    })
+    let usuario = usuario_por_id(db, db.last_insert_rowid())?;
+    Ok(usuario.expect("usuario recién creado"))
 }
 
 /// Usuario y hash de su clave, para verificar el login.
@@ -182,20 +552,92 @@ pub fn buscar_credenciales(
     nombre: &str,
 ) -> DbResult<Option<(Usuario, String)>> {
     db.query_row(
-        "SELECT id, nombre, clave_hash FROM usuarios
-         WHERE LOWER(nombre) = LOWER(?1)",
+        &format!(
+            "SELECT {COLUMNAS_USUARIO}, clave_hash FROM usuarios
+             WHERE LOWER(nombre) = LOWER(?1)"
+        ),
         params![nombre],
-        |row| {
-            Ok((
-                Usuario {
-                    id: row.get(0)?,
-                    nombre: row.get(1)?,
-                },
-                row.get::<_, String>(2)?,
-            ))
-        },
+        |row| Ok((usuario_desde_fila(row)?, row.get::<_, String>(6)?)),
     )
     .optional()
+}
+
+pub fn usuario_por_id(db: &Connection, usuario_id: i64) -> DbResult<Option<Usuario>> {
+    db.query_row(
+        &format!("SELECT {COLUMNAS_USUARIO} FROM usuarios WHERE id = ?1"),
+        params![usuario_id],
+        usuario_desde_fila,
+    )
+    .optional()
+}
+
+/// Busca por `codigo_publico` exacto (sin distinguir mayúsculas: el
+/// código se genera en mayúsculas, pero el usuario puede teclearlo en
+/// minúsculas al compartirlo).
+pub fn usuario_por_codigo_publico(
+    db: &Connection,
+    codigo: &str,
+) -> DbResult<Option<Usuario>> {
+    db.query_row(
+        &format!(
+            "SELECT {COLUMNAS_USUARIO} FROM usuarios
+             WHERE UPPER(codigo_publico) = UPPER(?1)"
+        ),
+        params![codigo],
+        usuario_desde_fila,
+    )
+    .optional()
+}
+
+/// Todos los usuarios (panel del admin), en orden de registro.
+pub fn listar_usuarios(db: &Connection) -> DbResult<Vec<Usuario>> {
+    let mut stmt = db.prepare(&format!(
+        "SELECT {COLUMNAS_USUARIO} FROM usuarios ORDER BY id ASC"
+    ))?;
+    let filas = stmt.query_map([], usuario_desde_fila)?;
+    filas.collect()
+}
+
+/// Cambia el estado y devuelve el usuario actualizado (`None` si no existe).
+pub fn actualizar_estado(
+    db: &Connection,
+    usuario_id: i64,
+    estado: &str,
+) -> DbResult<Option<Usuario>> {
+    let cambios = db.execute(
+        "UPDATE usuarios SET estado = ?1 WHERE id = ?2",
+        params![estado, usuario_id],
+    )?;
+    if cambios == 0 {
+        return Ok(None);
+    }
+    usuario_por_id(db, usuario_id)
+}
+
+pub fn actualizar_clave_publica(
+    db: &Connection,
+    usuario_id: i64,
+    clave_publica: &str,
+) -> DbResult<Option<Usuario>> {
+    let cambios = db.execute(
+        "UPDATE usuarios SET clave_publica = ?1 WHERE id = ?2",
+        params![clave_publica, usuario_id],
+    )?;
+    if cambios == 0 {
+        return Ok(None);
+    }
+    usuario_por_id(db, usuario_id)
+}
+
+/// Promueve a admin+aprobado al usuario con ese nombre (sin distinguir
+/// mayúsculas). Para el arranque con `ADMIN_USUARIO`. Devuelve si existía.
+pub fn promover_admin_por_nombre(db: &Connection, nombre: &str) -> DbResult<bool> {
+    let cambios = db.execute(
+        "UPDATE usuarios SET es_admin = 1, estado = 'aprobado'
+          WHERE LOWER(nombre) = LOWER(?1)",
+        params![nombre],
+    )?;
+    Ok(cambios > 0)
 }
 
 pub fn crear_sesion(db: &Connection, usuario_id: i64, token: &str) -> DbResult<()> {
@@ -206,27 +648,264 @@ pub fn crear_sesion(db: &Connection, usuario_id: i64, token: &str) -> DbResult<(
     Ok(())
 }
 
+/// Borra todas las sesiones de un usuario (al desactivarlo/rechazarlo:
+/// sus tokens dejan de valer al instante).
+pub fn borrar_sesiones_de_usuario(db: &Connection, usuario_id: i64) -> DbResult<()> {
+    db.execute(
+        "DELETE FROM sesiones WHERE usuario_id = ?1",
+        params![usuario_id],
+    )?;
+    Ok(())
+}
+
 pub fn usuario_por_token(db: &Connection, token: &str) -> DbResult<Option<Usuario>> {
     db.query_row(
-        "SELECT u.id, u.nombre FROM sesiones s
-         JOIN usuarios u ON u.id = s.usuario_id
-         WHERE s.token = ?1",
+        "SELECT u.id, u.nombre, u.codigo_publico, u.estado, u.es_admin,
+                u.clave_publica
+           FROM sesiones s
+           JOIN usuarios u ON u.id = s.usuario_id
+          WHERE s.token = ?1",
         params![token],
-        |row| {
-            Ok(Usuario {
-                id: row.get(0)?,
-                nombre: row.get(1)?,
-            })
-        },
+        usuario_desde_fila,
     )
     .optional()
+}
+
+// ---------------------------------------------------------------------------
+// Invitaciones de registro (un solo uso, las crea el admin)
+// ---------------------------------------------------------------------------
+
+/// ¿Existe ya ese código de invitación (usado o no)? Para generar únicos.
+pub fn invitacion_codigo_existe(db: &Connection, codigo: &str) -> DbResult<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM invitaciones_registro WHERE codigo = ?1)",
+        params![codigo],
+        |row| row.get::<_, bool>(0),
+    )
+}
+
+/// ¿El código existe y aún no se ha usado?
+pub fn invitacion_disponible(db: &Connection, codigo: &str) -> DbResult<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM invitaciones_registro
+                        WHERE codigo = ?1 AND usado_por IS NULL)",
+        params![codigo],
+        |row| row.get::<_, bool>(0),
+    )
+}
+
+pub fn crear_invitacion(
+    db: &Connection,
+    codigo: &str,
+    creada_por: i64,
+) -> DbResult<()> {
+    db.execute(
+        "INSERT INTO invitaciones_registro (codigo, creada_por, creado_en)
+         VALUES (?1, ?2, ?3)",
+        params![codigo, creada_por, ahora_iso()],
+    )?;
+    Ok(())
+}
+
+/// Marca la invitación como usada por ese usuario. Solo tiene efecto si
+/// seguía sin usar; devuelve si la marcó (un solo uso de verdad).
+pub fn marcar_invitacion_usada(
+    db: &Connection,
+    codigo: &str,
+    usado_por: i64,
+) -> DbResult<bool> {
+    let cambios = db.execute(
+        "UPDATE invitaciones_registro SET usado_por = ?1, usado_en = ?2
+          WHERE codigo = ?3 AND usado_por IS NULL",
+        params![usado_por, ahora_iso(), codigo],
+    )?;
+    Ok(cambios > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Amistades
+// ---------------------------------------------------------------------------
+
+fn amistad_desde_fila(row: &rusqlite::Row<'_>) -> rusqlite::Result<Amistad> {
+    Ok(Amistad {
+        id: row.get(0)?,
+        solicitante_id: row.get(1)?,
+        destinatario_id: row.get(2)?,
+        estado: row.get(3)?,
+    })
+}
+
+const SELECT_AMISTAD: &str =
+    "SELECT id, solicitante_id, destinatario_id, estado FROM amistades";
+
+/// Relación entre dos usuarios en cualquier dirección, si la hay.
+/// Como máximo hay una fila por pareja: la lógica de `main.rs` lo
+/// garantiza comprobando ambas direcciones antes de insertar.
+pub fn amistad_entre(db: &Connection, a: i64, b: i64) -> DbResult<Option<Amistad>> {
+    db.query_row(
+        &format!(
+            "{SELECT_AMISTAD}
+              WHERE (solicitante_id = ?1 AND destinatario_id = ?2)
+                 OR (solicitante_id = ?2 AND destinatario_id = ?1)"
+        ),
+        params![a, b],
+        amistad_desde_fila,
+    )
+    .optional()
+}
+
+pub fn son_amigos(db: &Connection, a: i64, b: i64) -> DbResult<bool> {
+    if a == b {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM amistades
+                        WHERE estado = 'aceptada'
+                          AND ((solicitante_id = ?1 AND destinatario_id = ?2)
+                            OR (solicitante_id = ?2 AND destinatario_id = ?1)))",
+        params![a, b],
+        |row| row.get::<_, bool>(0),
+    )
+}
+
+pub fn crear_solicitud_amistad(
+    db: &Connection,
+    solicitante_id: i64,
+    destinatario_id: i64,
+) -> DbResult<i64> {
+    db.execute(
+        "INSERT INTO amistades (solicitante_id, destinatario_id, estado, creado_en)
+         VALUES (?1, ?2, 'pendiente', ?3)",
+        params![solicitante_id, destinatario_id, ahora_iso()],
+    )?;
+    Ok(db.last_insert_rowid())
+}
+
+pub fn solicitud_por_id(db: &Connection, solicitud_id: i64) -> DbResult<Option<Amistad>> {
+    db.query_row(
+        &format!("{SELECT_AMISTAD} WHERE id = ?1"),
+        params![solicitud_id],
+        amistad_desde_fila,
+    )
+    .optional()
+}
+
+pub fn aceptar_solicitud(db: &Connection, solicitud_id: i64) -> DbResult<()> {
+    db.execute(
+        "UPDATE amistades SET estado = 'aceptada' WHERE id = ?1",
+        params![solicitud_id],
+    )?;
+    Ok(())
+}
+
+pub fn borrar_solicitud(db: &Connection, solicitud_id: i64) -> DbResult<()> {
+    db.execute("DELETE FROM amistades WHERE id = ?1", params![solicitud_id])?;
+    Ok(())
+}
+
+/// Borra la relación entre dos usuarios (amistad o solicitud pendiente).
+/// Devuelve si había algo que borrar.
+pub fn borrar_amistad_entre(db: &Connection, a: i64, b: i64) -> DbResult<bool> {
+    let cambios = db.execute(
+        "DELETE FROM amistades
+          WHERE (solicitante_id = ?1 AND destinatario_id = ?2)
+             OR (solicitante_id = ?2 AND destinatario_id = ?1)",
+        params![a, b],
+    )?;
+    Ok(cambios > 0)
+}
+
+/// Amigos aceptados de un usuario (con su clave pública, para cifrarles).
+pub fn amigos_de(db: &Connection, usuario_id: i64) -> DbResult<Vec<Usuario>> {
+    let mut stmt = db.prepare(
+        "SELECT u.id, u.nombre, u.codigo_publico, u.estado, u.es_admin,
+                u.clave_publica
+           FROM amistades am
+           JOIN usuarios u
+             ON u.id = CASE WHEN am.solicitante_id = ?1
+                            THEN am.destinatario_id
+                            ELSE am.solicitante_id END
+          WHERE am.estado = 'aceptada'
+            AND (am.solicitante_id = ?1 OR am.destinatario_id = ?1)
+          ORDER BY u.nombre ASC",
+    )?;
+    let filas = stmt.query_map(params![usuario_id], usuario_desde_fila)?;
+    filas.collect()
+}
+
+/// Ids de los amigos aceptados (presencia: solo ellos ven si estás en línea).
+pub fn ids_amigos(db: &Connection, usuario_id: i64) -> DbResult<Vec<i64>> {
+    let mut stmt = db.prepare(
+        "SELECT CASE WHEN solicitante_id = ?1 THEN destinatario_id
+                     ELSE solicitante_id END
+           FROM amistades
+          WHERE estado = 'aceptada'
+            AND (solicitante_id = ?1 OR destinatario_id = ?1)",
+    )?;
+    let filas = stmt.query_map(params![usuario_id], |row| row.get::<_, i64>(0))?;
+    filas.collect()
+}
+
+fn solicitudes_con_usuario(
+    db: &Connection,
+    usuario_id: i64,
+    recibidas: bool,
+) -> DbResult<Vec<SolicitudConUsuario>> {
+    // En las recibidas el "otro" es el solicitante; en las enviadas, el
+    // destinatario. Los dos SQL son fijos: nada de interpolar entrada.
+    let sql = if recibidas {
+        "SELECT am.id, u.id, u.nombre, u.codigo_publico, u.estado,
+                u.es_admin, u.clave_publica
+           FROM amistades am
+           JOIN usuarios u ON u.id = am.solicitante_id
+          WHERE am.estado = 'pendiente' AND am.destinatario_id = ?1
+          ORDER BY am.id ASC"
+    } else {
+        "SELECT am.id, u.id, u.nombre, u.codigo_publico, u.estado,
+                u.es_admin, u.clave_publica
+           FROM amistades am
+           JOIN usuarios u ON u.id = am.destinatario_id
+          WHERE am.estado = 'pendiente' AND am.solicitante_id = ?1
+          ORDER BY am.id ASC"
+    };
+    let mut stmt = db.prepare(sql)?;
+    let filas = stmt.query_map(params![usuario_id], |row| {
+        Ok(SolicitudConUsuario {
+            solicitud_id: row.get(0)?,
+            usuario: Usuario {
+                id: row.get(1)?,
+                nombre: row.get(2)?,
+                codigo_publico: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                estado: row.get(4)?,
+                es_admin: row.get::<_, i64>(5)? != 0,
+                clave_publica: row.get(6)?,
+            },
+        })
+    })?;
+    filas.collect()
+}
+
+/// Solicitudes pendientes que le han llegado a un usuario.
+pub fn solicitudes_recibidas(
+    db: &Connection,
+    usuario_id: i64,
+) -> DbResult<Vec<SolicitudConUsuario>> {
+    solicitudes_con_usuario(db, usuario_id, true)
+}
+
+/// Solicitudes pendientes que un usuario ha enviado.
+pub fn solicitudes_enviadas(
+    db: &Connection,
+    usuario_id: i64,
+) -> DbResult<Vec<SolicitudConUsuario>> {
+    solicitudes_con_usuario(db, usuario_id, false)
 }
 
 // ---------------------------------------------------------------------------
 // Salas y miembros
 // ---------------------------------------------------------------------------
 
-pub fn codigo_en_uso(db: &Connection, codigo: &str) -> DbResult<bool> {
+pub fn codigo_sala_en_uso(db: &Connection, codigo: &str) -> DbResult<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM salas WHERE codigo = ?1)",
         params![codigo],
@@ -241,17 +920,19 @@ pub fn crear_sala(
     codigo: &str,
     creado_por: i64,
 ) -> DbResult<Sala> {
-    db.execute(
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO salas (nombre, codigo, creado_por, creado_en)
          VALUES (?1, ?2, ?3, ?4)",
         params![nombre, codigo, creado_por, ahora_iso()],
     )?;
     let sala = Sala {
-        id: db.last_insert_rowid(),
+        id: tx.last_insert_rowid(),
         nombre: nombre.to_owned(),
         codigo: codigo.to_owned(),
     };
-    agregar_miembro(db, sala.id, creado_por)?;
+    agregar_miembro(&tx, sala.id, creado_por)?;
+    tx.commit()?;
     Ok(sala)
 }
 
@@ -316,151 +997,404 @@ pub fn salas_de_usuario(db: &Connection, usuario_id: i64) -> DbResult<Vec<Sala>>
     filas.collect()
 }
 
-/// Ids de los miembros de una sala (para difundir por WebSocket).
+/// Ids de los miembros actuales de una sala. Es el conjunto exacto de
+/// destinatarios que debe traer el `copias` de un mensaje/evento de sala.
 pub fn miembros_ids(db: &Connection, sala_id: i64) -> DbResult<Vec<i64>> {
     let mut stmt = db.prepare("SELECT usuario_id FROM sala_miembros WHERE sala_id = ?1")?;
     let filas = stmt.query_map(params![sala_id], |row| row.get::<_, i64>(0))?;
     filas.collect()
 }
 
-/// Miembros de una sala con nombre (para la presencia).
+/// Miembros de una sala con su `Usuario` completo (incluida la clave
+/// pública: el cliente la necesita para cifrar la copia de cada uno).
 pub fn miembros(db: &Connection, sala_id: i64) -> DbResult<Vec<Usuario>> {
     let mut stmt = db.prepare(
-        "SELECT u.id, u.nombre FROM sala_miembros sm
-         JOIN usuarios u ON u.id = sm.usuario_id
-         WHERE sm.sala_id = ?1 ORDER BY u.nombre",
+        "SELECT u.id, u.nombre, u.codigo_publico, u.estado, u.es_admin,
+                u.clave_publica
+           FROM sala_miembros sm
+           JOIN usuarios u ON u.id = sm.usuario_id
+          WHERE sm.sala_id = ?1 ORDER BY u.nombre ASC",
     )?;
-    let filas = stmt.query_map(params![sala_id], |row| {
-        Ok(Usuario {
-            id: row.get(0)?,
-            nombre: row.get(1)?,
-        })
+    let filas = stmt.query_map(params![sala_id], usuario_desde_fila)?;
+    filas.collect()
+}
+
+// ---------------------------------------------------------------------------
+// Mensajes cifrados (fan-out: una copia por destinatario)
+// ---------------------------------------------------------------------------
+
+/// Lee un mensaje desde el punto de vista de `solicitante_id`: la fila
+/// trae la copia de ese destinatario y `dm_con` se calcula para él.
+fn mensaje_desde_fila(
+    row: &rusqlite::Row<'_>,
+    solicitante_id: i64,
+) -> rusqlite::Result<MensajeCifrado> {
+    let sala_id: Option<i64> = row.get(1)?;
+    let dm_para: Option<i64> = row.get(2)?;
+    let autor_id: i64 = row.get(3)?;
+    let dm_con = dm_para.map(|para| {
+        if autor_id == solicitante_id {
+            para
+        } else {
+            autor_id
+        }
+    });
+    Ok(MensajeCifrado {
+        id: row.get(0)?,
+        sala_id,
+        dm_con,
+        autor_id,
+        autor_nombre: row.get(4)?,
+        tipo: row.get(5)?,
+        archivo_id: row.get(6)?,
+        iv: row.get(7)?,
+        ciphertext: row.get(8)?,
+        creado_en: row.get(9)?,
+    })
+}
+
+const SELECT_MENSAJE_CIFRADO: &str =
+    "SELECT m.id, m.sala_id, m.dm_para, m.autor_id, u.nombre, m.tipo,
+            m.archivo_id, c.iv, c.ciphertext, m.creado_en
+       FROM mensajes m
+       JOIN usuarios u ON u.id = m.autor_id
+       JOIN copias_mensaje c ON c.mensaje_id = m.id";
+
+/// Inserta un mensaje cifrado con todas sus copias en una transacción y
+/// devuelve la vista del autor (su propia copia). `main.rs` ya validó que
+/// el conjunto de destinatarios es el exacto; aquí solo se guarda.
+pub fn insertar_mensaje_cifrado(
+    db: &Connection,
+    sala_id: Option<i64>,
+    dm_para: Option<i64>,
+    autor_id: i64,
+    tipo: &str,
+    archivo_id: Option<i64>,
+    copias: &[CopiaEntrada],
+) -> DbResult<MensajeCifrado> {
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO mensajes (sala_id, dm_para, autor_id, tipo, archivo_id, creado_en)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![sala_id, dm_para, autor_id, tipo, archivo_id, ahora_iso()],
+    )?;
+    let mensaje_id = tx.last_insert_rowid();
+    for copia in copias {
+        tx.execute(
+            "INSERT INTO copias_mensaje (mensaje_id, destinatario_id, iv, ciphertext)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![mensaje_id, copia.destinatario_id, copia.iv, copia.ciphertext],
+        )?;
+    }
+    // Recién insertado con copia para el autor: la fila existe seguro.
+    let mensaje = obtener_mensaje_para(&tx, mensaje_id, autor_id)?;
+    tx.commit()?;
+    Ok(mensaje.expect("mensaje recién insertado"))
+}
+
+/// Un mensaje tal como lo ve un destinatario; `None` si no tiene copia
+/// (p. ej. entró a la sala después de que se envió).
+pub fn obtener_mensaje_para(
+    db: &Connection,
+    mensaje_id: i64,
+    destinatario_id: i64,
+) -> DbResult<Option<MensajeCifrado>> {
+    db.query_row(
+        &format!("{SELECT_MENSAJE_CIFRADO} WHERE m.id = ?1 AND c.destinatario_id = ?2"),
+        params![mensaje_id, destinatario_id],
+        |row| mensaje_desde_fila(row, destinatario_id),
+    )
+    .optional()
+}
+
+/// Historial de una sala para un miembro: SOLO mensajes de los que tiene
+/// copia. Un miembro nuevo no ve lo anterior a su entrada, porque nadie
+/// cifró una copia para él.
+pub fn mensajes_de_sala_para(
+    db: &Connection,
+    sala_id: i64,
+    usuario_id: i64,
+) -> DbResult<Vec<MensajeCifrado>> {
+    let mut stmt = db.prepare(&format!(
+        "{SELECT_MENSAJE_CIFRADO}
+          WHERE m.sala_id = ?1 AND c.destinatario_id = ?2
+          ORDER BY m.id ASC"
+    ))?;
+    let filas = stmt.query_map(params![sala_id, usuario_id], |row| {
+        mensaje_desde_fila(row, usuario_id)
+    })?;
+    filas.collect()
+}
+
+/// Historial DM entre dos usuarios para uno de ellos (solo sus copias).
+pub fn mensajes_dm_para(
+    db: &Connection,
+    usuario_id: i64,
+    otro_id: i64,
+) -> DbResult<Vec<MensajeCifrado>> {
+    let mut stmt = db.prepare(&format!(
+        "{SELECT_MENSAJE_CIFRADO}
+          WHERE m.sala_id IS NULL
+            AND ((m.autor_id = ?1 AND m.dm_para = ?2)
+              OR (m.autor_id = ?2 AND m.dm_para = ?1))
+            AND c.destinatario_id = ?1
+          ORDER BY m.id ASC"
+    ))?;
+    let filas = stmt.query_map(params![usuario_id, otro_id], |row| {
+        mensaje_desde_fila(row, usuario_id)
     })?;
     filas.collect()
 }
 
 // ---------------------------------------------------------------------------
-// Mensajes
+// Archivos cifrados (blob opaco en disco; descarga solo con autorización)
 // ---------------------------------------------------------------------------
 
-fn mensaje_desde_fila(row: &rusqlite::Row<'_>) -> rusqlite::Result<Mensaje> {
-    Ok(Mensaje {
+fn archivo_desde_fila(row: &rusqlite::Row<'_>) -> rusqlite::Result<Archivo> {
+    Ok(Archivo {
         id: row.get(0)?,
-        sala_id: row.get(1)?,
-        autor_id: row.get(2)?,
-        autor_nombre: row.get(3)?,
-        texto: row.get(4)?,
-        archivo_url: row.get(5)?,
-        archivo_tipo: row.get(6)?,
-        creado_en: row.get(7)?,
-    })
-}
-
-const SELECT_MENSAJE: &str = "SELECT m.id, m.sala_id, m.autor_id, u.nombre,
-                                     m.texto, m.archivo_url, m.archivo_tipo, m.creado_en
-                              FROM mensajes m JOIN usuarios u ON u.id = m.autor_id";
-
-/// Inserta un mensaje (texto o archivo) y devuelve el objeto completo.
-pub fn insertar_mensaje(
-    db: &Connection,
-    sala_id: i64,
-    autor_id: i64,
-    texto: &str,
-    archivo_url: Option<&str>,
-    archivo_tipo: Option<&str>,
-) -> DbResult<Mensaje> {
-    db.execute(
-        "INSERT INTO mensajes (sala_id, autor_id, texto, archivo_url, archivo_tipo, creado_en)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![sala_id, autor_id, texto, archivo_url, archivo_tipo, ahora_iso()],
-    )?;
-    // Recién insertado: la fila existe seguro.
-    let mensaje = obtener_mensaje(db, db.last_insert_rowid())?;
-    Ok(mensaje.expect("mensaje recién insertado"))
-}
-
-pub fn obtener_mensaje(db: &Connection, mensaje_id: i64) -> DbResult<Option<Mensaje>> {
-    db.query_row(
-        &format!("{SELECT_MENSAJE} WHERE m.id = ?1"),
-        params![mensaje_id],
-        mensaje_desde_fila,
-    )
-    .optional()
-}
-
-pub fn mensajes_de_sala(db: &Connection, sala_id: i64) -> DbResult<Vec<Mensaje>> {
-    let mut stmt = db.prepare(&format!(
-        "{SELECT_MENSAJE} WHERE m.sala_id = ?1 ORDER BY m.id ASC"
-    ))?;
-    let filas = stmt.query_map(params![sala_id], mensaje_desde_fila)?;
-    filas.collect()
-}
-
-// ---------------------------------------------------------------------------
-// Eventos
-// ---------------------------------------------------------------------------
-
-fn evento_desde_fila(row: &rusqlite::Row<'_>) -> rusqlite::Result<Evento> {
-    Ok(Evento {
-        id: row.get(0)?,
-        sala_id: row.get(1)?,
-        titulo: row.get(2)?,
-        descripcion: row.get(3)?,
-        fecha_hora: row.get(4)?,
-        creado_por: row.get(5)?,
+        autor_id: row.get(1)?,
+        sala_id: row.get(2)?,
+        dm_para: row.get(3)?,
+        nombre_disco: row.get(4)?,
+        tamano: row.get(5)?,
         creado_en: row.get(6)?,
     })
 }
 
-const SELECT_EVENTO: &str = "SELECT id, sala_id, titulo, descripcion, fecha_hora,
-                                    creado_por, creado_en
-                             FROM eventos";
-
-pub fn insertar_evento(
+pub fn insertar_archivo(
     db: &Connection,
-    sala_id: i64,
-    titulo: &str,
-    descripcion: &str,
-    fecha_hora: &str,
-    creado_por: i64,
-) -> DbResult<Evento> {
+    autor_id: i64,
+    sala_id: Option<i64>,
+    dm_para: Option<i64>,
+    nombre_disco: &str,
+    tamano: i64,
+) -> DbResult<Archivo> {
     db.execute(
-        "INSERT INTO eventos (sala_id, titulo, descripcion, fecha_hora, creado_por, creado_en)
+        "INSERT INTO archivos (autor_id, sala_id, dm_para, nombre_disco, tamano, creado_en)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![sala_id, titulo, descripcion, fecha_hora, creado_por, ahora_iso()],
+        params![autor_id, sala_id, dm_para, nombre_disco, tamano, ahora_iso()],
     )?;
-    let evento = obtener_evento(db, db.last_insert_rowid())?;
-    Ok(evento.expect("evento recién insertado"))
+    let archivo = obtener_archivo(db, db.last_insert_rowid())?;
+    Ok(archivo.expect("archivo recién insertado"))
 }
 
-pub fn obtener_evento(db: &Connection, evento_id: i64) -> DbResult<Option<Evento>> {
+pub fn obtener_archivo(db: &Connection, archivo_id: i64) -> DbResult<Option<Archivo>> {
     db.query_row(
-        &format!("{SELECT_EVENTO} WHERE id = ?1"),
-        params![evento_id],
-        evento_desde_fila,
+        "SELECT id, autor_id, sala_id, dm_para, nombre_disco, tamano, creado_en
+           FROM archivos WHERE id = ?1",
+        params![archivo_id],
+        archivo_desde_fila,
     )
     .optional()
 }
 
-pub fn eventos_de_sala(db: &Connection, sala_id: i64) -> DbResult<Vec<Evento>> {
+/// ¿Puede este usuario descargar el archivo? Solo si es el autor o si
+/// tiene copia del mensaje que lo adjunta. Ser miembro de la sala NO
+/// basta: quien entró después no recibió copia (ni la clave del archivo).
+pub fn usuario_puede_descargar(
+    db: &Connection,
+    archivo_id: i64,
+    usuario_id: i64,
+) -> DbResult<bool> {
+    db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM archivos a
+              WHERE a.id = ?1
+                AND (a.autor_id = ?2
+                     OR EXISTS(SELECT 1 FROM mensajes m
+                                JOIN copias_mensaje c ON c.mensaje_id = m.id
+                               WHERE m.archivo_id = a.id
+                                 AND c.destinatario_id = ?2)))",
+        params![archivo_id, usuario_id],
+        |row| row.get::<_, bool>(0),
+    )
+}
+
+/// Borra el registro de un archivo (limpieza si falla crear su mensaje;
+/// el blob en disco lo borra `main.rs`).
+pub fn borrar_archivo(db: &Connection, archivo_id: i64) -> DbResult<()> {
+    db.execute("DELETE FROM archivos WHERE id = ?1", params![archivo_id])?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Eventos cifrados (fan-out igual que mensajes)
+// ---------------------------------------------------------------------------
+
+/// Lee un evento desde el punto de vista de `solicitante_id`: la fila
+/// trae su copia y `dm_con` se calcula para él.
+fn evento_desde_fila(
+    row: &rusqlite::Row<'_>,
+    solicitante_id: i64,
+) -> rusqlite::Result<EventoCifrado> {
+    let sala_id: Option<i64> = row.get(1)?;
+    let dm_para: Option<i64> = row.get(2)?;
+    let creado_por: i64 = row.get(4)?;
+    let dm_con = dm_para.map(|para| {
+        if creado_por == solicitante_id {
+            para
+        } else {
+            creado_por
+        }
+    });
+    Ok(EventoCifrado {
+        id: row.get(0)?,
+        sala_id,
+        dm_con,
+        fecha_hora: row.get(3)?,
+        creado_por,
+        creado_en: row.get(5)?,
+        iv: row.get(6)?,
+        ciphertext: row.get(7)?,
+    })
+}
+
+const SELECT_EVENTO_CIFRADO: &str =
+    "SELECT e.id, e.sala_id, e.dm_para, e.fecha_hora, e.creado_por,
+            e.creado_en, c.iv, c.ciphertext
+       FROM eventos e
+       JOIN copias_evento c ON c.evento_id = e.id";
+
+/// Inserta un evento cifrado con sus copias y devuelve la vista del
+/// creador (su propia copia). Exactamente uno de `sala_id`/`dm_para`
+/// viene con valor: grupo o conversación privada.
+pub fn insertar_evento_cifrado(
+    db: &Connection,
+    sala_id: Option<i64>,
+    dm_para: Option<i64>,
+    creado_por: i64,
+    fecha_hora: &str,
+    copias: &[CopiaEntrada],
+) -> DbResult<EventoCifrado> {
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO eventos (sala_id, dm_para, fecha_hora, creado_por, creado_en)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![sala_id, dm_para, fecha_hora, creado_por, ahora_iso()],
+    )?;
+    let evento_id = tx.last_insert_rowid();
+    for copia in copias {
+        tx.execute(
+            "INSERT INTO copias_evento (evento_id, destinatario_id, iv, ciphertext)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![evento_id, copia.destinatario_id, copia.iv, copia.ciphertext],
+        )?;
+    }
+    let evento = obtener_evento_para(&tx, evento_id, creado_por)?;
+    tx.commit()?;
+    Ok(evento.expect("evento recién insertado"))
+}
+
+pub fn obtener_evento_para(
+    db: &Connection,
+    evento_id: i64,
+    destinatario_id: i64,
+) -> DbResult<Option<EventoCifrado>> {
+    db.query_row(
+        &format!("{SELECT_EVENTO_CIFRADO} WHERE e.id = ?1 AND c.destinatario_id = ?2"),
+        params![evento_id, destinatario_id],
+        |row| evento_desde_fila(row, destinatario_id),
+    )
+    .optional()
+}
+
+/// Eventos de una sala para un miembro: solo los que tienen copia suya.
+pub fn eventos_de_sala_para(
+    db: &Connection,
+    sala_id: i64,
+    usuario_id: i64,
+) -> DbResult<Vec<EventoCifrado>> {
     let mut stmt = db.prepare(&format!(
-        "{SELECT_EVENTO} WHERE sala_id = ?1 ORDER BY fecha_hora ASC, id ASC"
+        "{SELECT_EVENTO_CIFRADO}
+          WHERE e.sala_id = ?1 AND c.destinatario_id = ?2
+          ORDER BY e.fecha_hora ASC, e.id ASC"
     ))?;
-    let filas = stmt.query_map(params![sala_id], evento_desde_fila)?;
+    let filas = stmt.query_map(params![sala_id, usuario_id], |row| {
+        evento_desde_fila(row, usuario_id)
+    })?;
     filas.collect()
 }
 
+/// Eventos de un DM entre dos usuarios para uno de ellos (solo sus copias).
+pub fn eventos_dm_para(
+    db: &Connection,
+    usuario_id: i64,
+    otro_id: i64,
+) -> DbResult<Vec<EventoCifrado>> {
+    let mut stmt = db.prepare(&format!(
+        "{SELECT_EVENTO_CIFRADO}
+          WHERE e.sala_id IS NULL
+            AND ((e.creado_por = ?1 AND e.dm_para = ?2)
+              OR (e.creado_por = ?2 AND e.dm_para = ?1))
+            AND c.destinatario_id = ?1
+          ORDER BY e.fecha_hora ASC, e.id ASC"
+    ))?;
+    let filas = stmt.query_map(params![usuario_id, otro_id], |row| {
+        evento_desde_fila(row, usuario_id)
+    })?;
+    filas.collect()
+}
+
+fn evento_base_desde_fila(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventoBase> {
+    Ok(EventoBase {
+        id: row.get(0)?,
+        sala_id: row.get(1)?,
+        dm_para: row.get(2)?,
+        fecha_hora: row.get(3)?,
+        creado_por: row.get(4)?,
+        creado_en: row.get(5)?,
+    })
+}
+
+const SELECT_EVENTO_BASE: &str =
+    "SELECT id, sala_id, dm_para, fecha_hora, creado_por, creado_en FROM eventos";
+
+/// Metadatos de un evento sin copia (para comprobar quién lo creó).
+pub fn obtener_evento(db: &Connection, evento_id: i64) -> DbResult<Option<EventoBase>> {
+    db.query_row(
+        &format!("{SELECT_EVENTO_BASE} WHERE id = ?1"),
+        params![evento_id],
+        evento_base_desde_fila,
+    )
+    .optional()
+}
+
+/// Borra un evento y todas sus copias.
 pub fn borrar_evento(db: &Connection, evento_id: i64) -> DbResult<()> {
-    db.execute("DELETE FROM eventos WHERE id = ?1", params![evento_id])?;
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM copias_evento WHERE evento_id = ?1",
+        params![evento_id],
+    )?;
+    tx.execute("DELETE FROM eventos WHERE id = ?1", params![evento_id])?;
+    tx.commit()?;
     Ok(())
 }
 
 /// Eventos aún sin avisar (para la tarea de recordatorios).
-pub fn eventos_sin_avisar(db: &Connection) -> DbResult<Vec<Evento>> {
+pub fn eventos_sin_avisar(db: &Connection) -> DbResult<Vec<EventoBase>> {
     let mut stmt = db.prepare(&format!(
-        "{SELECT_EVENTO} WHERE avisado = 0 ORDER BY fecha_hora ASC"
+        "{SELECT_EVENTO_BASE} WHERE avisado = 0 ORDER BY fecha_hora ASC"
     ))?;
-    let filas = stmt.query_map([], evento_desde_fila)?;
+    let filas = stmt.query_map([], evento_base_desde_fila)?;
+    filas.collect()
+}
+
+/// Copias de un evento (para difundir el recordatorio personalizado:
+/// cada destinatario recibe la suya, nadie recibe la de otro).
+pub fn copias_de_evento(db: &Connection, evento_id: i64) -> DbResult<Vec<CopiaEntrada>> {
+    let mut stmt = db.prepare(
+        "SELECT destinatario_id, iv, ciphertext FROM copias_evento
+          WHERE evento_id = ?1",
+    )?;
+    let filas = stmt.query_map(params![evento_id], |row| {
+        Ok(CopiaEntrada {
+            destinatario_id: row.get(0)?,
+            iv: row.get(1)?,
+            ciphertext: row.get(2)?,
+        })
+    })?;
     filas.collect()
 }
 
@@ -470,4 +1404,72 @@ pub fn marcar_evento_avisado(db: &Connection, evento_id: i64) -> DbResult<()> {
         params![evento_id],
     )?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Conversaciones (lista propia: DM con amigos + grupos)
+// ---------------------------------------------------------------------------
+
+/// Conversaciones del usuario mezclando DM y grupos, ordenadas por
+/// actividad reciente descendente. Incluye un DM por cada amigo aceptado
+/// aunque aún no haya mensajes (`ultimo_mensaje_en` null, al final) y
+/// todos los grupos donde es miembro.
+///
+/// La actividad es el `MAX(creado_en)` de los mensajes de esa
+/// conversación DE LOS QUE EL USUARIO TIENE COPIA: en un grupo al que
+/// entró tarde, la actividad anterior a su entrada no le concierne (ni
+/// la puede leer). `creado_en` es RFC 3339 en UTC, así que el orden
+/// lexicográfico coincide con el cronológico.
+pub fn conversaciones_de_usuario(
+    db: &Connection,
+    usuario_id: i64,
+) -> DbResult<Vec<Conversacion>> {
+    let mut stmt = db.prepare(
+        "SELECT tipo, id, nombre, codigo, codigo_publico, ultimo_mensaje_en
+           FROM (
+               SELECT 'dm' AS tipo, u.id AS id, u.nombre AS nombre,
+                      NULL AS codigo, u.codigo_publico AS codigo_publico,
+                      (SELECT MAX(m.creado_en)
+                         FROM mensajes m
+                         JOIN copias_mensaje c
+                           ON c.mensaje_id = m.id AND c.destinatario_id = ?1
+                        WHERE m.sala_id IS NULL
+                          AND ((m.autor_id = ?1 AND m.dm_para = u.id)
+                            OR (m.autor_id = u.id AND m.dm_para = ?1))
+                      ) AS ultimo_mensaje_en
+                 FROM amistades am
+                 JOIN usuarios u
+                   ON u.id = CASE WHEN am.solicitante_id = ?1
+                                  THEN am.destinatario_id
+                                  ELSE am.solicitante_id END
+                WHERE am.estado = 'aceptada'
+                  AND (am.solicitante_id = ?1 OR am.destinatario_id = ?1)
+               UNION ALL
+               SELECT 'grupo' AS tipo, s.id AS id, s.nombre AS nombre,
+                      s.codigo AS codigo, NULL AS codigo_publico,
+                      (SELECT MAX(m.creado_en)
+                         FROM mensajes m
+                         JOIN copias_mensaje c
+                           ON c.mensaje_id = m.id AND c.destinatario_id = ?1
+                        WHERE m.sala_id = s.id
+                      ) AS ultimo_mensaje_en
+                 FROM salas s
+                 JOIN sala_miembros sm ON sm.sala_id = s.id
+                WHERE sm.usuario_id = ?1
+           )
+          ORDER BY (ultimo_mensaje_en IS NULL) ASC,
+                   ultimo_mensaje_en DESC,
+                   nombre ASC",
+    )?;
+    let filas = stmt.query_map(params![usuario_id], |row| {
+        Ok(Conversacion {
+            tipo: row.get(0)?,
+            id: row.get(1)?,
+            nombre: row.get(2)?,
+            codigo: row.get(3)?,
+            codigo_publico: row.get(4)?,
+            ultimo_mensaje_en: row.get(5)?,
+        })
+    })?;
+    filas.collect()
 }

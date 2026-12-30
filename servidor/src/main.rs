@@ -1,29 +1,46 @@
-//! Servidor de mensajería (prototipo).
+//! Servidor de mensajería con E2EE y acceso limitado.
 //!
 //! - REST con axum 0.8 + SQLite (rusqlite, bundled) tras la capa `db`.
 //! - Autenticación con token aleatorio guardado en la tabla `sesiones`
 //!   (header `Authorization: Bearer <token>`; en WebSocket, `?token=`).
-//! - WebSocket para mensajes de sala, señalización WebRTC (`senal`),
-//!   presencia y recordatorios de eventos.
-//! - Subida de fotos/videos por multipart, servidos desde `/archivos/`.
+//! - E2EE con fan-out: el cliente cifra una copia por destinatario y el
+//!   servidor solo guarda/difunde `iv` + `ciphertext` opacos. Nunca ve
+//!   texto plano de mensajes, archivos ni eventos, y no guarda ninguna
+//!   clave privada (solo las claves públicas que publica cada usuario).
+//! - Acceso limitado: registro con invitación de un solo uso del admin o
+//!   pendiente de aprobación; ID público `CF-XXXXXX` para pedirse
+//!   amistad; solo amigos aceptados pueden DM/llamarse/verse en línea;
+//!   las salas solo entre usuarios aprobados. Todo se valida en cada
+//!   endpoint y en cada mensaje WebSocket.
+//! - Archivos: blob cifrado opaco en disco, descarga solo con Bearer y
+//!   autorización por copia (no hay URLs públicas).
+//! - WebSocket para difusión personalizada (cada quien recibe SU copia),
+//!   señalización WebRTC (`senal` solo entre amigos), presencia solo
+//!   visible entre amigos y recordatorios de eventos.
 //!
 //! Variables de entorno:
 //! - `PORT`           puerto de escucha en 0.0.0.0 (defecto: 8080).
 //!                    Render inyecta `PORT`; hay que leerlo de ahí.
 //! - `DATABASE_PATH`  ruta del archivo SQLite (defecto: `mensajeria.db`)
-//! - `UPLOADS_DIR`    carpeta de archivos subidos (defecto: `uploads`)
+//! - `UPLOADS_DIR`    carpeta de archivos cifrados (defecto: `uploads`)
+//! - `ADMIN_USUARIO`  opcional: nombre que entra como admin+aprobado al
+//!                    registrarse, y que se promueve a admin+aprobado al
+//!                    arrancar si ya existe en la BD.
 //!
 //! Nota de despliegue: en Render el disco es efímero, así que SQLite y
 //! `uploads/` se pierden en cada despliegue/reinicio. La capa de datos
 //! está encapsulada en `db.rs` para migrar a Postgres sin tocar los
 //! handlers (ver el comentario al inicio de ese módulo); los archivos
 //! necesitarían almacenamiento externo (S3 o similar).
+//!
+//! Contrato completo de la API/WS y modelo de seguridad: ver
+//! `servidor/README.md`.
 
 mod db;
 
 use std::{
-    collections::HashMap,
-    path::{Path as FsPath, PathBuf},
+    collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -43,7 +60,7 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use db::{Evento, Mensaje, Sala, Usuario};
+use db::{CopiaEntrada, EventoCifrado, MensajeCifrado, Sala, SolicitudConUsuario, Usuario};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use rusqlite::Connection;
@@ -52,10 +69,25 @@ use serde_json::{json, Value};
 use tokio::{io::AsyncWriteExt, sync::mpsc};
 use tower_http::cors::CorsLayer;
 
-/// Límite de tamaño para archivos subidos: 50 MB.
+/// Límite de tamaño para el blob cifrado subido: 50 MB.
 const LIMITE_ARCHIVO: u64 = 50 * 1024 * 1024;
-/// Margen sobre el límite para el resto del cuerpo multipart.
-const LIMITE_CUERPO: usize = 51 * 1024 * 1024;
+/// Margen sobre el límite para el resto del cuerpo multipart (incluido el
+/// campo `copias`, que con muchos miembros puede pesar).
+const LIMITE_CUERPO_MULTIPART: usize = 56 * 1024 * 1024;
+/// Límite de cuerpo para los POST JSON con `copias` (mensajes/eventos).
+/// El defecto de axum (2 MB) se quedaría corto con salas grandes.
+const LIMITE_CUERPO_COPIAS: usize = 8 * 1024 * 1024;
+/// Máximo de copias por mensaje/evento (= máximo de destinatarios).
+const MAX_COPIAS: usize = 500;
+/// `iv` en base64: 12 bytes son 16 caracteres; se da margen de sobra.
+const MAX_IV: usize = 128;
+/// `ciphertext` en base64 por copia. Un texto largo o la clave+metadatos
+/// de un archivo caben de sobra; esto solo frena abusos.
+const MAX_CIPHERTEXT: usize = 64 * 1024;
+/// Campo `copias` del multipart de archivos (string JSON).
+const MAX_COPIAS_JSON: usize = 4 * 1024 * 1024;
+/// Clave pública JWK como string: ~2 KB máximo.
+const MAX_CLAVE_PUBLICA: usize = 2048;
 
 // ---------------------------------------------------------------------------
 // Estado compartido
@@ -74,6 +106,8 @@ struct AppState {
     /// Usuarios conectados por WebSocket: usuario_id -> conexiones abiertas
     /// (un usuario puede tener varias pestañas/dispositivos a la vez).
     clientes: Arc<Mutex<HashMap<i64, Vec<Conexion>>>>,
+    /// Nombre del admin según `ADMIN_USUARIO` (si la variable está puesta).
+    admin_usuario: Option<String>,
 }
 
 impl AppState {
@@ -85,6 +119,12 @@ impl AppState {
 
     fn clientes(&self) -> MutexGuard<'_, HashMap<i64, Vec<Conexion>>> {
         self.clientes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn esta_en_linea(&self, usuario_id: i64) -> bool {
+        self.clientes()
+            .get(&usuario_id)
+            .map_or(false, |conexiones| !conexiones.is_empty())
     }
 
     /// Envía un texto JSON a todas las conexiones de un usuario.
@@ -109,45 +149,133 @@ impl AppState {
         entregado
     }
 
-    /// Difunde un texto JSON a todos los miembros conectados de una sala
-    /// (incluido quien originó el evento; el cliente lo usa como eco).
-    fn difundir_a_sala(&self, sala_id: i64, texto: &str) {
-        let miembros: Vec<i64> = {
-            let db = self.db();
-            db::miembros_ids(&db, sala_id).unwrap_or_default()
-        };
-        for usuario_id in miembros {
-            self.enviar_a_usuario(usuario_id, texto);
+    /// Cierra las conexiones WebSocket de un usuario (al desactivarlo:
+    /// borrar sus sesiones no basta si ya tiene un socket abierto).
+    /// Al soltar los emisores, la tarea de envío de cada socket termina.
+    fn desconectar_usuario(&self, usuario_id: i64) {
+        self.clientes().remove(&usuario_id);
+    }
+
+    /// Difunde un mensaje cifrado: cada destinatario recibe SU copia
+    /// (incluido el autor, como eco con la suya). En DM, `dm_con` se
+    /// recalcula para el receptor: para el amigo, el "otro" es el autor.
+    fn difundir_mensaje(&self, mensaje_autor: &MensajeCifrado, copias: &[CopiaEntrada]) {
+        for copia in copias {
+            let mut mensaje = mensaje_autor.clone();
+            mensaje.iv = copia.iv.clone();
+            mensaje.ciphertext = copia.ciphertext.clone();
+            if mensaje.sala_id.is_none() && copia.destinatario_id != mensaje.autor_id {
+                mensaje.dm_con = Some(mensaje.autor_id);
+            }
+            let payload = json!({ "tipo": "mensaje", "mensaje": mensaje }).to_string();
+            self.enviar_a_usuario(copia.destinatario_id, &payload);
         }
     }
 
-    /// Construye y difunde el mensaje de presencia de una sala:
-    /// `{tipo:"presencia", sala_id, usuarios:[{id,nombre}]}` con los
-    /// miembros que tienen al menos una conexión WebSocket abierta.
+    /// Difunde un evento cifrado personalizado (`tipo` es "evento" al
+    /// crearlo o "recordatorio" cuando toca avisar): cada destinatario
+    /// recibe su copia, nadie recibe la de otro. En DM, `dm_con` se
+    /// recalcula para el receptor igual que en los mensajes.
+    fn difundir_evento(
+        &self,
+        tipo: &str,
+        evento_creador: &EventoCifrado,
+        copias: &[CopiaEntrada],
+    ) {
+        for copia in copias {
+            let mut evento = evento_creador.clone();
+            evento.iv = copia.iv.clone();
+            evento.ciphertext = copia.ciphertext.clone();
+            if evento.sala_id.is_none() && copia.destinatario_id != evento.creado_por {
+                evento.dm_con = Some(evento.creado_por);
+            }
+            let payload = json!({ "tipo": tipo, "evento": evento }).to_string();
+            self.enviar_a_usuario(copia.destinatario_id, &payload);
+        }
+    }
+
+    /// Presencia de una sala, PERSONALIZADA por receptor: cada miembro
+    /// recibe la lista de conectados que son sus amigos aceptados, más
+    /// él mismo. Quien no es tu amigo no sabe si estás en línea, aunque
+    /// compartáis sala.
     fn difundir_presencia(&self, sala_id: i64) {
-        let miembros: Vec<Usuario> = {
+        let (miembros, amigos_por_miembro): (Vec<Usuario>, HashMap<i64, HashSet<i64>>) = {
             let db = self.db();
-            match db::miembros(&db, sala_id) {
+            let miembros = match db::miembros(&db, sala_id) {
                 Ok(miembros) => miembros,
                 Err(_) => return,
+            };
+            let mut amigos = HashMap::new();
+            for miembro in &miembros {
+                let ids = db::ids_amigos(&db, miembro.id).unwrap_or_default();
+                amigos.insert(miembro.id, ids.into_iter().collect::<HashSet<i64>>());
             }
+            (miembros, amigos)
         };
 
-        let conectados: Vec<Usuario> = {
+        let conectados: HashSet<i64> = {
             let clientes = self.clientes();
             miembros
-                .into_iter()
+                .iter()
                 .filter(|u| clientes.get(&u.id).map_or(false, |c| !c.is_empty()))
+                .map(|u| u.id)
                 .collect()
         };
 
+        for receptor in &miembros {
+            if !conectados.contains(&receptor.id) {
+                continue;
+            }
+            let amigos = amigos_por_miembro.get(&receptor.id);
+            let visibles: Vec<Value> = miembros
+                .iter()
+                .filter(|u| {
+                    conectados.contains(&u.id)
+                        && (u.id == receptor.id
+                            || amigos.map_or(false, |a| a.contains(&u.id)))
+                })
+                .map(|u| json!({ "id": u.id, "nombre": u.nombre }))
+                .collect();
+            let payload = json!({
+                "tipo": "presencia",
+                "sala_id": sala_id,
+                "usuarios": visibles,
+            })
+            .to_string();
+            self.enviar_a_usuario(receptor.id, &payload);
+        }
+    }
+
+    /// Avisa a los amigos aceptados de que un usuario se conectó o se
+    /// desconectó: `{tipo:"presencia_amigos", usuario_id, en_linea}`.
+    /// Solo los amigos reciben esto; nadie más sabe si estás en línea.
+    fn difundir_presencia_amigos(&self, usuario_id: i64, en_linea: bool) {
+        let amigos: Vec<i64> = {
+            let db = self.db();
+            db::ids_amigos(&db, usuario_id).unwrap_or_default()
+        };
         let payload = json!({
-            "tipo": "presencia",
-            "sala_id": sala_id,
-            "usuarios": conectados,
+            "tipo": "presencia_amigos",
+            "usuario_id": usuario_id,
+            "en_linea": en_linea,
         })
         .to_string();
-        self.difundir_a_sala(sala_id, &payload);
+        for amigo_id in amigos {
+            self.enviar_a_usuario(amigo_id, &payload);
+        }
+    }
+
+    /// Avisa a la otra parte de un cambio de amistad:
+    /// `{tipo:"amistad", estado, usuario}`. El cliente suele re-pedir
+    /// `GET /api/amigos` al recibirlo.
+    fn notificar_amistad(&self, para_id: i64, de: &Usuario, estado: &str) {
+        let payload = json!({
+            "tipo": "amistad",
+            "estado": estado,
+            "usuario": de,
+        })
+        .to_string();
+        self.enviar_a_usuario(para_id, &payload);
     }
 }
 
@@ -207,9 +335,66 @@ struct AuthRespuesta {
 }
 
 #[derive(Deserialize)]
+struct RegistroEntrada {
+    nombre: String,
+    clave: String,
+    #[serde(default)]
+    codigo_invitacion: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Credenciales {
     nombre: String,
     clave: String,
+}
+
+#[derive(Deserialize)]
+struct ClavePublicaEntrada {
+    clave_publica: String,
+}
+
+#[derive(Serialize)]
+struct InvitacionRespuesta {
+    codigo: String,
+}
+
+#[derive(Deserialize)]
+struct BuscarQuery {
+    codigo: String,
+}
+
+#[derive(Serialize)]
+struct BuscarRespuesta {
+    usuario: Usuario,
+    /// "ninguna" | "amigos" | "enviada" | "recibida"
+    relacion: String,
+}
+
+#[derive(Deserialize)]
+struct SolicitarAmistadEntrada {
+    codigo_publico: String,
+}
+
+#[derive(Serialize)]
+struct SolicitarAmistadRespuesta {
+    ok: bool,
+    /// "pendiente" | "aceptada" (aceptada si el otro ya te había pedido)
+    estado: String,
+}
+
+/// `Usuario` + si está en línea (solo se revela entre amigos).
+#[derive(Serialize)]
+struct AmigoConPresencia {
+    #[serde(flatten)]
+    usuario: Usuario,
+    en_linea: bool,
+}
+
+#[derive(Serialize)]
+struct AmigosRespuesta {
+    amigos: Vec<AmigoConPresencia>,
+    recibidas: Vec<SolicitudConUsuario>,
+    enviadas: Vec<SolicitudConUsuario>,
 }
 
 #[derive(Deserialize)]
@@ -222,12 +407,16 @@ struct UnirseSala {
     codigo: String,
 }
 
+/// Cuerpo de los POST de mensajes cifrados: una copia por destinatario.
+#[derive(Deserialize)]
+struct EnviarCopias {
+    copias: Vec<CopiaEntrada>,
+}
+
 #[derive(Deserialize)]
 struct CrearEvento {
-    titulo: String,
-    #[serde(default)]
-    descripcion: String,
     fecha_hora: String,
+    copias: Vec<CopiaEntrada>,
 }
 
 #[derive(Deserialize)]
@@ -246,13 +435,9 @@ fn generar_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Código de invitación de 6 caracteres, sin caracteres ambiguos (0/O, 1/I/L).
-fn generar_codigo() -> String {
-    const ALFABETO: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-    let mut rng = rand::thread_rng();
-    (0..6)
-        .map(|_| ALFABETO[rng.gen_range(0..ALFABETO.len())] as char)
-        .collect()
+/// Código de sala de 6 caracteres, sin caracteres ambiguos (0/O, 1/I/L).
+fn generar_codigo_sala() -> String {
+    db::generar_codigo_aleatorio(6)
 }
 
 /// Acepta RFC 3339 (`2026-12-31T20:00:00-06:00` o con `Z`) y, como
@@ -281,6 +466,12 @@ fn validar_nombre(nombre: &str) -> ApiResult<String> {
     Ok(nombre)
 }
 
+/// Normaliza un código tecleado por el usuario (`CF-...`, `INV-...`,
+/// código de sala): sin espacios y en mayúsculas.
+fn normalizar_codigo(codigo: &str) -> String {
+    codigo.trim().to_uppercase()
+}
+
 /// Comprueba que la sala existe y que el usuario es miembro.
 fn exigir_miembro(db: &Connection, sala_id: i64, usuario_id: i64) -> ApiResult<()> {
     if !db::sala_existe(db, sala_id)? {
@@ -292,11 +483,118 @@ fn exigir_miembro(db: &Connection, sala_id: i64, usuario_id: i64) -> ApiResult<(
     Ok(())
 }
 
+/// Comprueba que dos usuarios son amigos aceptados (requisito para DM,
+/// llamadas y presencia). Sin amistad no hay contacto directo.
+fn exigir_amistad(db: &Connection, usuario_id: i64, otro_id: i64) -> ApiResult<()> {
+    if !db::son_amigos(db, usuario_id, otro_id)? {
+        return Err(ApiError::forbidden(
+            "solo puedes hacer esto con amigos aceptados",
+        ));
+    }
+    Ok(())
+}
+
+/// Usuario destino de un DM: debe existir (404 si no) y, si
+/// `exigir_aprobado`, estar aprobado (no se escribe a desactivados).
+fn obtener_otro_usuario(
+    db: &Connection,
+    otro_id: i64,
+    exigir_aprobado: bool,
+) -> ApiResult<Usuario> {
+    let otro = db::usuario_por_id(db, otro_id)?
+        .ok_or_else(|| ApiError::not_found("el usuario no existe"))?;
+    if exigir_aprobado && otro.estado != "aprobado" {
+        return Err(ApiError::forbidden("ese usuario no está disponible"));
+    }
+    Ok(otro)
+}
+
+/// `iv`/`ciphertext` deben ser base64 (estándar o url-safe) no vacío y
+/// dentro del límite. El servidor no los descifra: solo frena basura.
+fn validar_base64ish(valor: &str, maximo: usize, campo: &str) -> ApiResult<()> {
+    if valor.is_empty() {
+        return Err(ApiError::bad_request(format!("{campo} no puede estar vacío")));
+    }
+    if valor.len() > maximo {
+        return Err(ApiError::bad_request(format!("{campo} es demasiado grande")));
+    }
+    let valido = valor
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='));
+    if !valido {
+        return Err(ApiError::bad_request(format!(
+            "{campo} debe venir en base64"
+        )));
+    }
+    Ok(())
+}
+
+/// Valida el fan-out: el conjunto de destinatarios de `copias` debe ser
+/// EXACTAMENTE `esperados` (sin duplicados, sin extras, sin faltantes).
+/// Así nadie puede colar una copia para un tercero ni dejar a un miembro
+/// actual sin la suya. `mensaje_error` explica el conjunto esperado.
+fn validar_copias(
+    copias: &[CopiaEntrada],
+    esperados: &[i64],
+    mensaje_error: &str,
+) -> ApiResult<()> {
+    if copias.is_empty() || copias.len() > MAX_COPIAS {
+        return Err(ApiError::bad_request("número de copias no válido"));
+    }
+    let destinatarios: HashSet<i64> = copias.iter().map(|c| c.destinatario_id).collect();
+    let esperados_set: HashSet<i64> = esperados.iter().copied().collect();
+    if destinatarios.len() != copias.len() || destinatarios != esperados_set {
+        return Err(ApiError::bad_request(mensaje_error.to_owned()));
+    }
+    for copia in copias {
+        validar_base64ish(&copia.iv, MAX_IV, "el iv de una copia")?;
+        validar_base64ish(&copia.ciphertext, MAX_CIPHERTEXT, "el ciphertext de una copia")?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
-// Autenticación (extractor)
+// Autenticación (extractores)
 // ---------------------------------------------------------------------------
 
-/// Usuario autenticado vía `Authorization: Bearer <token>`.
+/// Resuelve el `Authorization: Bearer <token>` a un usuario y aplica la
+/// regla de estado: por defecto solo "aprobado"; con `aceptar_pendiente`
+/// también "pendiente" (para `GET /api/yo`). Rechazado/desactivado
+/// siempre quedan fuera, aunque conserven un token viejo.
+fn autenticar(
+    parts: &Parts,
+    state: &AppState,
+    aceptar_pendiente: bool,
+) -> ApiResult<Usuario> {
+    let token = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|valor| valor.to_str().ok())
+        .and_then(|valor| valor.strip_prefix("Bearer "))
+        .map(|token| token.trim())
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| ApiError::unauthorized("falta el token de sesión"))?;
+
+    let usuario = {
+        let db = state.db();
+        db::usuario_por_token(&db, token)?
+    }
+    .ok_or_else(|| ApiError::unauthorized("token inválido"))?;
+
+    match usuario.estado.as_str() {
+        "aprobado" => Ok(usuario),
+        "pendiente" if aceptar_pendiente => Ok(usuario),
+        "pendiente" => Err(ApiError::forbidden(
+            "tu cuenta está pendiente de aprobación",
+        )),
+        "rechazado" => Err(ApiError::forbidden("tu cuenta fue rechazada")),
+        "desactivado" => Err(ApiError::forbidden("tu cuenta está desactivada")),
+        _ => Err(ApiError::forbidden("tu cuenta no está aprobada")),
+    }
+}
+
+/// Usuario aprobado. Es el extractor de casi toda la API: un pendiente
+/// con token válido no puede hacer nada más que consultar `/api/yo`.
 struct AuthUser(Usuario);
 
 impl FromRequestParts<AppState> for AuthUser {
@@ -306,34 +604,64 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|valor| valor.to_str().ok())
-            .and_then(|valor| valor.strip_prefix("Bearer "))
-            .map(|token| token.trim())
-            .filter(|token| !token.is_empty())
-            .ok_or_else(|| ApiError::unauthorized("falta el token de sesión"))?;
+        Ok(AuthUser(autenticar(parts, state, false)?))
+    }
+}
 
-        let db = state.db();
-        match db::usuario_por_token(&db, token)? {
-            Some(usuario) => Ok(AuthUser(usuario)),
-            None => Err(ApiError::unauthorized("token inválido")),
+/// Usuario aprobado o pendiente (solo para `GET /api/yo`: el cliente lo
+/// usa para saber que sigue pendiente sin poder usar el resto).
+struct AuthUserConPendiente(Usuario);
+
+impl FromRequestParts<AppState> for AuthUserConPendiente {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(AuthUserConPendiente(autenticar(parts, state, true)?))
+    }
+}
+
+/// Usuario aprobado y administrador (endpoints `/api/admin/...`).
+struct AdminUser(Usuario);
+
+impl FromRequestParts<AppState> for AdminUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let usuario = autenticar(parts, state, false)?;
+        if !usuario.es_admin {
+            return Err(ApiError::forbidden(
+                "solo el administrador puede hacer esto",
+            ));
         }
+        Ok(AdminUser(usuario))
     }
 }
 
 // ---------------------------------------------------------------------------
-// Handlers REST
+// Handlers REST: cuentas
 // ---------------------------------------------------------------------------
 
 async fn salud() -> Json<Value> {
     Json(json!({ "ok": true }))
 }
 
+/// Registro con acceso limitado:
+/// - El primer usuario de la BD entra aprobado y admin.
+/// - Si el nombre coincide con `ADMIN_USUARIO`, aprobado y admin.
+/// - Con un código de invitación válido y sin usar, aprobado (el código
+///   se consume; inválido o usado es 400, aunque fueras el primero/admin).
+/// - Sin código, queda "pendiente" hasta que el admin lo apruebe.
+/// En todos los casos se devuelve token: el pendiente puede entrar a
+/// consultar su estado en `/api/yo`, pero nada más.
 async fn registro(
     State(state): State<AppState>,
-    Json(entrada): Json<Credenciales>,
+    Json(entrada): Json<RegistroEntrada>,
 ) -> ApiResult<(StatusCode, Json<AuthRespuesta>)> {
     let nombre = validar_nombre(&entrada.nombre)?;
     if entrada.clave.chars().count() < 4 {
@@ -341,6 +669,11 @@ async fn registro(
             "la clave debe tener al menos 4 caracteres",
         ));
     }
+    let codigo_invitacion = entrada
+        .codigo_invitacion
+        .as_deref()
+        .map(normalizar_codigo)
+        .filter(|codigo| !codigo.is_empty());
 
     // Hash fuera del bloqueo de la base de datos (argon2 es lento a propósito).
     let sal = SaltString::generate(&mut OsRng);
@@ -352,11 +685,46 @@ async fn registro(
         })?
         .to_string();
 
+    // Todo lo demás bajo el mismo bloqueo: comprobar invitación, contar
+    // usuarios y crear la cuenta es atómico frente a otros registros.
     let db = state.db();
     if db::nombre_en_uso(&db, &nombre)? {
         return Err(ApiError::conflict("ese nombre ya está registrado"));
     }
-    let usuario = db::crear_usuario(&db, &nombre, &clave_hash)?;
+    if let Some(codigo) = &codigo_invitacion {
+        if !db::invitacion_disponible(&db, codigo)? {
+            return Err(ApiError::bad_request(
+                "el código de invitación no es válido o ya se usó",
+            ));
+        }
+    }
+
+    let es_primero = db::contar_usuarios(&db)? == 0;
+    let es_admin_env = state
+        .admin_usuario
+        .as_deref()
+        .map_or(false, |admin| admin.to_lowercase() == nombre.to_lowercase());
+    let (estado, es_admin) = if es_primero || es_admin_env {
+        ("aprobado", true)
+    } else if codigo_invitacion.is_some() {
+        ("aprobado", false)
+    } else {
+        ("pendiente", false)
+    };
+
+    let codigo_publico = db::generar_codigo_publico_unico(&db)?;
+    let usuario = db::crear_usuario(
+        &db,
+        &nombre,
+        &clave_hash,
+        &codigo_publico,
+        estado,
+        es_admin,
+    )?;
+    if let Some(codigo) = &codigo_invitacion {
+        // Ya se comprobó disponible bajo este mismo bloqueo: se consume.
+        db::marcar_invitacion_usada(&db, codigo, usuario.id)?;
+    }
     let token = generar_token();
     db::crear_sesion(&db, usuario.id, &token)?;
     Ok((
@@ -383,6 +751,15 @@ async fn login(
         .verify_password(entrada.clave.as_bytes(), &hash_guardado)
         .map_err(|_| ApiError::unauthorized("nombre o clave incorrectos"))?;
 
+    // El pendiente sí entra (token limitado a /api/yo); rechazado y
+    // desactivado no entran ni con la clave correcta.
+    match usuario.estado.as_str() {
+        "aprobado" | "pendiente" => {}
+        "rechazado" => return Err(ApiError::forbidden("tu cuenta fue rechazada")),
+        "desactivado" => return Err(ApiError::forbidden("tu cuenta está desactivada")),
+        _ => return Err(ApiError::forbidden("tu cuenta no está aprobada")),
+    }
+
     let token = generar_token();
     {
         let db = state.db();
@@ -390,6 +767,347 @@ async fn login(
     }
     Ok(Json(AuthRespuesta { token, usuario }))
 }
+
+/// Quién soy (vale también para pendientes: así el cliente sabe su estado).
+async fn yo(AuthUserConPendiente(usuario): AuthUserConPendiente) -> Json<Usuario> {
+    Json(usuario)
+}
+
+/// Publica (o rota) mi clave pública. Solo aprobados. Es un JWK en JSON
+/// como string opaco: se valida que parsea como JSON y el tamaño, nada
+/// más; el servidor no la interpreta.
+async fn publicar_clave_publica(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Json(entrada): Json<ClavePublicaEntrada>,
+) -> ApiResult<Json<Usuario>> {
+    let clave_publica = entrada.clave_publica.trim().to_owned();
+    if clave_publica.is_empty() || clave_publica.len() > MAX_CLAVE_PUBLICA {
+        return Err(ApiError::bad_request(
+            "la clave pública debe ser un JWK en JSON de máximo 2 KB",
+        ));
+    }
+    if serde_json::from_str::<Value>(&clave_publica).is_err() {
+        return Err(ApiError::bad_request(
+            "la clave pública debe ser un JWK en JSON válido",
+        ));
+    }
+    let db = state.db();
+    let actualizado = db::actualizar_clave_publica(&db, usuario.id, &clave_publica)?
+        .ok_or_else(|| ApiError::not_found("el usuario no existe"))?;
+    Ok(Json(actualizado))
+}
+
+// ---------------------------------------------------------------------------
+// Handlers REST: administración (solo es_admin)
+// ---------------------------------------------------------------------------
+
+/// Crea un código de invitación de registro de un solo uso: `INV-XXXXXX`.
+async fn crear_invitacion(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+) -> ApiResult<Json<InvitacionRespuesta>> {
+    let db = state.db();
+    let mut codigo = format!("INV-{}", db::generar_codigo_aleatorio(6));
+    for _ in 0..20 {
+        if !db::invitacion_codigo_existe(&db, &codigo)? {
+            break;
+        }
+        codigo = format!("INV-{}", db::generar_codigo_aleatorio(6));
+    }
+    db::crear_invitacion(&db, &codigo, admin.id)?;
+    Ok(Json(InvitacionRespuesta { codigo }))
+}
+
+async fn listar_usuarios_admin(
+    State(state): State<AppState>,
+    AdminUser(_admin): AdminUser,
+) -> ApiResult<Json<Vec<Usuario>>> {
+    let db = state.db();
+    Ok(Json(db::listar_usuarios(&db)?))
+}
+
+/// Cambios de estado que puede hacer el admin sobre otro usuario:
+/// - aprobar: pendiente o rechazado -> aprobado (aprobado: sin cambio).
+/// - rechazar: solo pendientes -> rechazado, y se borran sus sesiones.
+/// - desactivar: cualquiera menos uno mismo -> desactivado, se borran
+///   sus sesiones y se le cierran los WebSocket abiertos.
+/// - activar: desactivado -> aprobado (aprobado: sin cambio).
+fn cambiar_estado_usuario(
+    state: &AppState,
+    admin: &Usuario,
+    usuario_id: i64,
+    accion: &str,
+) -> ApiResult<Usuario> {
+    let (actualizado, desconectar) = {
+        let db = state.db();
+        let objetivo = db::usuario_por_id(&db, usuario_id)?
+            .ok_or_else(|| ApiError::not_found("el usuario no existe"))?;
+
+        let nuevo_estado = match (accion, objetivo.estado.as_str()) {
+            ("aprobar", "pendiente") | ("aprobar", "rechazado") => "aprobado",
+            ("aprobar", "aprobado") => "aprobado",
+            ("aprobar", _) => {
+                return Err(ApiError::bad_request(
+                    "ese usuario está desactivado; usa activar",
+                ))
+            }
+            ("rechazar", "pendiente") => "rechazado",
+            ("rechazar", _) => {
+                return Err(ApiError::bad_request(
+                    "solo se puede rechazar a usuarios pendientes",
+                ))
+            }
+            ("desactivar", _) => {
+                if objetivo.id == admin.id {
+                    return Err(ApiError::bad_request(
+                        "no puedes desactivarte a ti mismo",
+                    ));
+                }
+                "desactivado"
+            }
+            ("activar", "desactivado") | ("activar", "aprobado") => "aprobado",
+            ("activar", _) => {
+                return Err(ApiError::bad_request(
+                    "ese usuario no está desactivado; usa aprobar",
+                ))
+            }
+            _ => return Err(ApiError::bad_request("acción no reconocida")),
+        };
+
+        let actualizado = db::actualizar_estado(&db, usuario_id, nuevo_estado)?
+            .ok_or_else(|| ApiError::not_found("el usuario no existe"))?;
+        // Rechazado/desactivado: sus tokens dejan de valer al instante.
+        let desconectar = matches!(nuevo_estado, "rechazado" | "desactivado");
+        if desconectar {
+            db::borrar_sesiones_de_usuario(&db, usuario_id)?;
+        }
+        (actualizado, desconectar)
+    };
+
+    if desconectar {
+        // Cerrar también los sockets abiertos y avisar a sus amigos de
+        // que ya no está en línea (la limpieza del socket repetirá el
+        // aviso de presencia, sin daño).
+        state.desconectar_usuario(usuario_id);
+        state.difundir_presencia_amigos(usuario_id, false);
+        let salas: Vec<Sala> = {
+            let db = state.db();
+            db::salas_de_usuario(&db, usuario_id).unwrap_or_default()
+        };
+        for sala in salas {
+            state.difundir_presencia(sala.id);
+        }
+    }
+    Ok(actualizado)
+}
+
+async fn aprobar_usuario(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    Path(usuario_id): Path<i64>,
+) -> ApiResult<Json<Usuario>> {
+    Ok(Json(
+        cambiar_estado_usuario(&state, &admin, usuario_id, "aprobar")?,
+    ))
+}
+
+async fn rechazar_usuario(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    Path(usuario_id): Path<i64>,
+) -> ApiResult<Json<Usuario>> {
+    Ok(Json(
+        cambiar_estado_usuario(&state, &admin, usuario_id, "rechazar")?,
+    ))
+}
+
+async fn desactivar_usuario(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    Path(usuario_id): Path<i64>,
+) -> ApiResult<Json<Usuario>> {
+    Ok(Json(
+        cambiar_estado_usuario(&state, &admin, usuario_id, "desactivar")?,
+    ))
+}
+
+async fn activar_usuario(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    Path(usuario_id): Path<i64>,
+) -> ApiResult<Json<Usuario>> {
+    Ok(Json(
+        cambiar_estado_usuario(&state, &admin, usuario_id, "activar")?,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Handlers REST: amigos
+// ---------------------------------------------------------------------------
+
+/// Busca un usuario por su `codigo_publico` EXACTO (nada de buscar por
+/// nombre ni listar gente: solo se encuentra a quien te compartió su
+/// código). Solo usuarios aprobados y nunca uno mismo; en cualquier otro
+/// caso, 404 sin revelar si existe.
+async fn buscar_usuario(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Query(consulta): Query<BuscarQuery>,
+) -> ApiResult<Json<BuscarRespuesta>> {
+    let codigo = normalizar_codigo(&consulta.codigo);
+    let db = state.db();
+    let encontrado = db::usuario_por_codigo_publico(&db, &codigo)?
+        .filter(|u| u.estado == "aprobado" && u.id != usuario.id)
+        .ok_or_else(|| ApiError::not_found("no hay ningún usuario con ese código"))?;
+
+    let relacion = match db::amistad_entre(&db, usuario.id, encontrado.id)? {
+        None => "ninguna",
+        Some(amistad) if amistad.estado == "aceptada" => "amigos",
+        Some(amistad) if amistad.solicitante_id == usuario.id => "enviada",
+        Some(_) => "recibida",
+    };
+    Ok(Json(BuscarRespuesta {
+        usuario: encontrado,
+        relacion: relacion.to_owned(),
+    }))
+}
+
+/// Pide amistad por `codigo_publico`. Si el otro ya te había pedido a ti,
+/// la solicitud se acepta automáticamente. Repetir la petición es
+/// idempotente. Avisa por WS a la otra parte (`{tipo:"amistad"}`).
+async fn solicitar_amistad(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Json(entrada): Json<SolicitarAmistadEntrada>,
+) -> ApiResult<Json<SolicitarAmistadRespuesta>> {
+    let codigo = normalizar_codigo(&entrada.codigo_publico);
+    if codigo == usuario.codigo_publico {
+        return Err(ApiError::bad_request("no puedes agregarte a ti mismo"));
+    }
+
+    let (destinatario, estado) = {
+        let db = state.db();
+        let destinatario = db::usuario_por_codigo_publico(&db, &codigo)?
+            .filter(|u| u.estado == "aprobado")
+            .ok_or_else(|| ApiError::not_found("no hay ningún usuario con ese código"))?;
+
+        let estado = match db::amistad_entre(&db, usuario.id, destinatario.id)? {
+            Some(amistad) if amistad.estado == "aceptada" => "aceptada",
+            Some(amistad) if amistad.solicitante_id == usuario.id => "pendiente",
+            Some(amistad) => {
+                // El otro ya me había solicitado: se acepta al momento.
+                db::aceptar_solicitud(&db, amistad.id)?;
+                "aceptada"
+            }
+            None => {
+                db::crear_solicitud_amistad(&db, usuario.id, destinatario.id)?;
+                "pendiente"
+            }
+        };
+        (destinatario, estado)
+    };
+
+    state.notificar_amistad(destinatario.id, &usuario, estado);
+    Ok(Json(SolicitarAmistadRespuesta {
+        ok: true,
+        estado: estado.to_owned(),
+    }))
+}
+
+/// Mis amigos (con `en_linea`: solo entre amigos se revela), las
+/// solicitudes recibidas y las enviadas.
+async fn listar_amigos(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+) -> ApiResult<Json<AmigosRespuesta>> {
+    let (amigos, recibidas, enviadas) = {
+        let db = state.db();
+        (
+            db::amigos_de(&db, usuario.id)?,
+            db::solicitudes_recibidas(&db, usuario.id)?,
+            db::solicitudes_enviadas(&db, usuario.id)?,
+        )
+    };
+    let amigos = amigos
+        .into_iter()
+        .map(|amigo| {
+            let en_linea = state.esta_en_linea(amigo.id);
+            AmigoConPresencia {
+                usuario: amigo,
+                en_linea,
+            }
+        })
+        .collect();
+    Ok(Json(AmigosRespuesta {
+        amigos,
+        recibidas,
+        enviadas,
+    }))
+}
+
+/// Acepta una solicitud recibida. Solo el destinatario puede aceptarla.
+async fn aceptar_amistad(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(solicitud_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let solicitante_id = {
+        let db = state.db();
+        let solicitud = db::solicitud_por_id(&db, solicitud_id)?
+            .ok_or_else(|| ApiError::not_found("la solicitud no existe"))?;
+        if solicitud.destinatario_id != usuario.id {
+            return Err(ApiError::forbidden(
+                "solo quien recibió la solicitud puede aceptarla",
+            ));
+        }
+        if solicitud.estado != "pendiente" {
+            return Err(ApiError::bad_request("la solicitud ya no está pendiente"));
+        }
+        db::aceptar_solicitud(&db, solicitud_id)?;
+        solicitud.solicitante_id
+    };
+    state.notificar_amistad(solicitante_id, &usuario, "aceptada");
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Rechaza una solicitud recibida (borra la fila: se puede volver a
+/// pedir en el futuro). No se avisa al solicitante.
+async fn rechazar_amistad(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(solicitud_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let db = state.db();
+    let solicitud = db::solicitud_por_id(&db, solicitud_id)?
+        .ok_or_else(|| ApiError::not_found("la solicitud no existe"))?;
+    if solicitud.destinatario_id != usuario.id {
+        return Err(ApiError::forbidden(
+            "solo quien recibió la solicitud puede rechazarla",
+        ));
+    }
+    if solicitud.estado != "pendiente" {
+        return Err(ApiError::bad_request("la solicitud ya no está pendiente"));
+    }
+    db::borrar_solicitud(&db, solicitud_id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Elimina una amistad (o cancela una solicitud pendiente con ese
+/// usuario). Idempotente: si no había relación, también es `{ok:true}`.
+async fn eliminar_amigo(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(usuario_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let db = state.db();
+    db::borrar_amistad_entre(&db, usuario.id, usuario_id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------------------
+// Handlers REST: salas
+// ---------------------------------------------------------------------------
 
 async fn crear_sala(
     State(state): State<AppState>,
@@ -400,12 +1118,12 @@ async fn crear_sala(
     let db = state.db();
 
     // Código único de 6 caracteres; reintenta si choca con uno existente.
-    let mut codigo = generar_codigo();
+    let mut codigo = generar_codigo_sala();
     for _ in 0..20 {
-        if !db::codigo_en_uso(&db, &codigo)? {
+        if !db::codigo_sala_en_uso(&db, &codigo)? {
             break;
         }
-        codigo = generar_codigo();
+        codigo = generar_codigo_sala();
     }
 
     let sala = db::crear_sala(&db, &nombre, &codigo, usuario.id)?;
@@ -417,12 +1135,15 @@ async fn unirse_a_sala(
     AuthUser(usuario): AuthUser,
     Json(entrada): Json<UnirseSala>,
 ) -> ApiResult<Json<Sala>> {
-    let codigo = entrada.codigo.trim().to_uppercase();
+    let codigo = normalizar_codigo(&entrada.codigo);
     let db = state.db();
 
     let sala = db::sala_por_codigo(&db, &codigo)?
         .ok_or_else(|| ApiError::not_found("no hay ninguna sala con ese código"))?;
-    // Unirse dos veces no es error: simplemente ya eres miembro.
+    // Unirse dos veces no es error: simplemente ya eres miembro. Solo los
+    // aprobados llegan aquí (extractor AuthUser), así que las salas son
+    // solo entre aprobados. Ojo: un miembro nuevo no ve el historial
+    // anterior, porque nadie cifró copias para él.
     db::agregar_miembro(&db, sala.id, usuario.id)?;
     Ok(Json(sala))
 }
@@ -435,306 +1156,557 @@ async fn listar_salas(
     Ok(Json(db::salas_de_usuario(&db, usuario.id)?))
 }
 
-async fn historial_mensajes(
+/// Miembros de una sala (solo miembros). Incluye la clave pública de
+/// cada uno: el cliente la necesita para cifrar su copia de cada mensaje.
+async fn miembros_sala(
     State(state): State<AppState>,
     AuthUser(usuario): AuthUser,
     Path(sala_id): Path<i64>,
-) -> ApiResult<Json<Vec<Mensaje>>> {
+) -> ApiResult<Json<Vec<Usuario>>> {
     let db = state.db();
     exigir_miembro(&db, sala_id, usuario.id)?;
-    Ok(Json(db::mensajes_de_sala(&db, sala_id)?))
+    Ok(Json(db::miembros(&db, sala_id)?))
 }
 
-// --- Archivos ---------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Handlers REST: mensajes cifrados
+// ---------------------------------------------------------------------------
 
-/// Determina ("foto"|"video", extensión a guardar) a partir del nombre del
-/// archivo y su content-type. Devuelve `None` si no es imagen ni video.
-fn clasificar_archivo(
-    nombre_archivo: Option<&str>,
-    content_type: Option<&str>,
-) -> Option<(&'static str, String)> {
-    const EXT_FOTO: [&str; 5] = ["jpg", "jpeg", "png", "gif", "webp"];
-    const EXT_VIDEO: [&str; 3] = ["mp4", "webm", "mov"];
-
-    let extension = nombre_archivo
-        .and_then(|nombre| FsPath::new(nombre).extension())
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.to_ascii_lowercase());
-
-    let tipo_por_extension = extension.as_deref().and_then(|ext| {
-        if EXT_FOTO.contains(&ext) {
-            Some("foto")
-        } else if EXT_VIDEO.contains(&ext) {
-            Some("video")
-        } else {
-            None
-        }
-    });
-
-    let content_type = content_type
-        .map(|ct| ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
-    let tipo_por_contenido = content_type.as_deref().and_then(|ct| {
-        if ct.starts_with("image/") {
-            Some("foto")
-        } else if ct.starts_with("video/") {
-            Some("video")
-        } else {
-            None
-        }
-    });
-
-    // Si el content-type declara algo que no es imagen/video (y no es el
-    // genérico octet-stream), se rechaza aunque la extensión parezca válida.
-    if let Some(ct) = content_type.as_deref() {
-        if tipo_por_contenido.is_none() && ct != "application/octet-stream" && !ct.is_empty() {
-            return None;
-        }
-    }
-    // Extensión y content-type deben coincidir en la clase de archivo.
-    if let (Some(a), Some(b)) = (tipo_por_extension, tipo_por_contenido) {
-        if a != b {
-            return None;
-        }
-    }
-
-    match (tipo_por_extension, extension) {
-        (Some(tipo), Some(ext)) => Some((tipo, ext)),
-        // Sin extensión útil: se deduce del content-type.
-        (None, _) => {
-            let tipo = tipo_por_contenido?;
-            let subtipo = content_type.as_deref()?.split('/').nth(1)?;
-            let ext = match subtipo {
-                "jpeg" => "jpg",
-                "quicktime" => "mov",
-                otro if EXT_FOTO.contains(&otro) || EXT_VIDEO.contains(&otro) => otro,
-                _ => return None,
-            };
-            Some((tipo, ext.to_owned()))
-        }
-        _ => None,
-    }
-}
-
-async fn subir_archivo(
+/// Envía un mensaje de texto cifrado a una sala. Las copias deben ser
+/// exactamente para los miembros actuales (autor incluido, con copia
+/// para sí mismo). Devuelve la vista del autor y difunde a cada
+/// destinatario su copia por WS.
+async fn enviar_mensaje_sala(
     State(state): State<AppState>,
     AuthUser(usuario): AuthUser,
     Path(sala_id): Path<i64>,
-    mut multipart: Multipart,
-) -> ApiResult<Json<Mensaje>> {
-    {
+    Json(entrada): Json<EnviarCopias>,
+) -> ApiResult<Json<MensajeCifrado>> {
+    let mensaje = {
         let db = state.db();
         exigir_miembro(&db, sala_id, usuario.id)?;
+        let miembros = db::miembros_ids(&db, sala_id)?;
+        validar_copias(
+            &entrada.copias,
+            &miembros,
+            "las copias deben ser exactamente para los miembros actuales de la sala",
+        )?;
+        db::insertar_mensaje_cifrado(
+            &db,
+            Some(sala_id),
+            None,
+            usuario.id,
+            "texto",
+            None,
+            &entrada.copias,
+        )?
+    };
+    state.difundir_mensaje(&mensaje, &entrada.copias);
+    Ok(Json(mensaje))
+}
+
+/// Envía un DM cifrado. Exige amistad aceptada y copias exactamente para
+/// {autor, amigo}.
+async fn enviar_mensaje_dm(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(otro_id): Path<i64>,
+    Json(entrada): Json<EnviarCopias>,
+) -> ApiResult<Json<MensajeCifrado>> {
+    if otro_id == usuario.id {
+        return Err(ApiError::bad_request("no puedes enviarte mensajes a ti mismo"));
+    }
+    let mensaje = {
+        let db = state.db();
+        obtener_otro_usuario(&db, otro_id, true)?;
+        exigir_amistad(&db, usuario.id, otro_id)?;
+        validar_copias(
+            &entrada.copias,
+            &[usuario.id, otro_id],
+            "las copias deben ser exactamente para ti y para tu amigo",
+        )?;
+        db::insertar_mensaje_cifrado(
+            &db,
+            None,
+            Some(otro_id),
+            usuario.id,
+            "texto",
+            None,
+            &entrada.copias,
+        )?
+    };
+    state.difundir_mensaje(&mensaje, &entrada.copias);
+    Ok(Json(mensaje))
+}
+
+/// Historial de una sala: solo mensajes de los que tengo copia.
+async fn historial_mensajes_sala(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(sala_id): Path<i64>,
+) -> ApiResult<Json<Vec<MensajeCifrado>>> {
+    let db = state.db();
+    exigir_miembro(&db, sala_id, usuario.id)?;
+    Ok(Json(db::mensajes_de_sala_para(&db, sala_id, usuario.id)?))
+}
+
+/// Historial DM con un amigo: solo mis copias. Exige amistad aceptada.
+async fn historial_mensajes_dm(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(otro_id): Path<i64>,
+) -> ApiResult<Json<Vec<MensajeCifrado>>> {
+    let db = state.db();
+    obtener_otro_usuario(&db, otro_id, false)?;
+    exigir_amistad(&db, usuario.id, otro_id)?;
+    Ok(Json(db::mensajes_dm_para(&db, usuario.id, otro_id)?))
+}
+
+// ---------------------------------------------------------------------------
+// Handlers REST: conversaciones (vista principal: DM 1 a 1 + grupos)
+// ---------------------------------------------------------------------------
+
+/// Una conversación en la lista propia del usuario. En DM, `id` es el
+/// `usuario_id` del amigo, `codigo` es null y `en_linea` dice si está
+/// conectado (solo entre amigos se revela); en grupo, `id` es el
+/// `sala_id`, `codigo_publico` es null y `en_linea` es null.
+#[derive(Serialize)]
+struct ConversacionRespuesta {
+    /// "dm" | "grupo"
+    tipo: String,
+    id: i64,
+    nombre: String,
+    codigo: Option<String>,
+    codigo_publico: Option<String>,
+    en_linea: Option<bool>,
+    ultimo_mensaje_en: Option<String>,
+}
+
+/// Lista propia mezclando DM y grupos, ordenada por actividad reciente
+/// (último mensaje del que tengo copia) descendente. Incluye DM con
+/// todos los amigos aceptados aunque aún no haya mensajes
+/// (`ultimo_mensaje_en: null`, al final) y todos mis grupos.
+async fn listar_conversaciones(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+) -> ApiResult<Json<Vec<ConversacionRespuesta>>> {
+    let conversaciones = {
+        let db = state.db();
+        db::conversaciones_de_usuario(&db, usuario.id)?
+    };
+    let respuesta = conversaciones
+        .into_iter()
+        .map(|conversacion| {
+            let en_linea = if conversacion.tipo == "dm" {
+                Some(state.esta_en_linea(conversacion.id))
+            } else {
+                None
+            };
+            ConversacionRespuesta {
+                tipo: conversacion.tipo,
+                id: conversacion.id,
+                nombre: conversacion.nombre,
+                codigo: conversacion.codigo,
+                codigo_publico: conversacion.codigo_publico,
+                en_linea,
+                ultimo_mensaje_en: conversacion.ultimo_mensaje_en,
+            }
+        })
+        .collect();
+    Ok(Json(respuesta))
+}
+
+// ---------------------------------------------------------------------------
+// Handlers REST: archivos cifrados
+// ---------------------------------------------------------------------------
+
+/// Destino de una subida de archivo: una sala (grupo) o un DM.
+#[derive(Clone, Copy)]
+enum DestinoArchivo {
+    Sala(i64),
+    Dm(i64),
+}
+
+/// Valida que el autor puede subir a ese destino y devuelve el conjunto
+/// exacto de destinatarios que deben traer las copias. Se llama antes de
+/// leer el multipart (fallar rápido) y otra vez al insertar (la
+/// membresía/amistad pudo cambiar durante la subida).
+fn destinatarios_para_archivo(
+    db: &Connection,
+    usuario_id: i64,
+    destino: DestinoArchivo,
+) -> ApiResult<Vec<i64>> {
+    match destino {
+        DestinoArchivo::Sala(sala_id) => {
+            exigir_miembro(db, sala_id, usuario_id)?;
+            Ok(db::miembros_ids(db, sala_id)?)
+        }
+        DestinoArchivo::Dm(otro_id) => {
+            obtener_otro_usuario(db, otro_id, true)?;
+            exigir_amistad(db, usuario_id, otro_id)?;
+            Ok(vec![usuario_id, otro_id])
+        }
+    }
+}
+
+/// Subida común de archivo cifrado (sala o DM). Multipart con:
+/// - campo `archivo`: el blob cifrado opaco (máx. 50 MB). El servidor no
+///   clasifica extensión ni content-type: en disco va con nombre
+///   aleatorio `.bin` y no se sirve por ninguna URL pública.
+/// - campo `copias`: string JSON con el array de copias por destinatario
+///   (el plaintext de cada copia lleva la clave del archivo, el mime,
+///   el nombre real, etc.; eso es asunto del cliente).
+/// Crea el mensaje tipo "archivo" con sus copias, difunde personalizado
+/// y devuelve la vista del autor.
+async fn subir_archivo_comun(
+    state: &AppState,
+    usuario: &Usuario,
+    destino: DestinoArchivo,
+    multipart: Multipart,
+) -> ApiResult<Json<MensajeCifrado>> {
+    // Nombre en disco aleatorio, sin extensión útil: no revela tipo ni
+    // nombre original, y no es adivinable.
+    let mut aleatorio = [0u8; 16];
+    rand::thread_rng().fill(&mut aleatorio);
+    let nombre_disco = format!(
+        "{}.bin",
+        aleatorio.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let ruta = state.uploads_dir.join(&nombre_disco);
+
+    match procesar_subida_archivo(state, usuario, destino, multipart, &nombre_disco).await {
+        Ok(mensaje) => Ok(Json(mensaje)),
+        Err(error) => {
+            // Ningún error deja blobs huérfanos en disco.
+            let _ = tokio::fs::remove_file(&ruta).await;
+            Err(error)
+        }
+    }
+}
+
+async fn procesar_subida_archivo(
+    state: &AppState,
+    usuario: &Usuario,
+    destino: DestinoArchivo,
+    mut multipart: Multipart,
+    nombre_disco: &str,
+) -> ApiResult<MensajeCifrado> {
+    if let DestinoArchivo::Dm(otro_id) = destino {
+        if otro_id == usuario.id {
+            return Err(ApiError::bad_request(
+                "no puedes enviarte archivos a ti mismo",
+            ));
+        }
+    }
+    // Autorización antes de aceptar un solo byte.
+    {
+        let db = state.db();
+        destinatarios_para_archivo(&db, usuario.id, destino)?;
     }
 
-    // Busca el campo "archivo" y lo escribe en disco por trozos,
-    // contando bytes para imponer el límite de 50 MB.
-    let mut guardado: Option<(String, &'static str)> = None; // (nombre en disco, tipo)
+    let ruta = state.uploads_dir.join(nombre_disco);
+    let mut tamano_archivo: Option<u64> = None;
+    let mut copias_json: Option<String> = None;
+
     while let Some(mut campo) = multipart
         .next_field()
         .await
         .map_err(|e| ApiError::bad_request(format!("multipart inválido: {e}")))?
     {
-        if campo.name() != Some("archivo") {
-            continue;
-        }
-        let (tipo, extension) =
-            clasificar_archivo(campo.file_name(), campo.content_type()).ok_or_else(|| {
-                ApiError::bad_request("solo se permiten imágenes (jpg, png, gif, webp) y videos (mp4, webm, mov)")
-            })?;
-
-        let mut aleatorio = [0u8; 8];
-        rand::thread_rng().fill(&mut aleatorio);
-        let sufijo: String = aleatorio.iter().map(|b| format!("{b:02x}")).collect();
-        let nombre_disco = format!(
-            "{}-{}.{}",
-            Utc::now().timestamp_millis(),
-            sufijo,
-            extension
-        );
-        let ruta = state.uploads_dir.join(&nombre_disco);
-
-        let mut archivo = tokio::fs::File::create(&ruta).await.map_err(|e| {
-            eprintln!("no se pudo crear {}: {e}", ruta.display());
-            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "no se pudo guardar el archivo")
-        })?;
-
-        let mut total: u64 = 0;
-        let mut resultado: ApiResult<()> = Ok(());
-        loop {
-            match campo.chunk().await {
-                Ok(Some(trozo)) => {
-                    total += trozo.len() as u64;
-                    if total > LIMITE_ARCHIVO {
-                        resultado = Err(ApiError::new(
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "el archivo supera el límite de 50 MB",
-                        ));
-                        break;
-                    }
-                    if let Err(e) = archivo.write_all(&trozo).await {
-                        eprintln!("error escribiendo {}: {e}", ruta.display());
-                        resultado = Err(ApiError::new(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "no se pudo guardar el archivo",
-                        ));
-                        break;
+        match campo.name() {
+            Some("archivo") if tamano_archivo.is_none() => {
+                let mut archivo = tokio::fs::File::create(&ruta).await.map_err(|e| {
+                    eprintln!("no se pudo crear {}: {e}", ruta.display());
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "no se pudo guardar el archivo",
+                    )
+                })?;
+                let mut total: u64 = 0;
+                loop {
+                    match campo.chunk().await {
+                        Ok(Some(trozo)) => {
+                            total += trozo.len() as u64;
+                            if total > LIMITE_ARCHIVO {
+                                return Err(ApiError::new(
+                                    StatusCode::PAYLOAD_TOO_LARGE,
+                                    "el archivo supera el límite de 50 MB",
+                                ));
+                            }
+                            archivo.write_all(&trozo).await.map_err(|e| {
+                                eprintln!("error escribiendo {}: {e}", ruta.display());
+                                ApiError::new(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "no se pudo guardar el archivo",
+                                )
+                            })?;
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            return Err(ApiError::bad_request(format!(
+                                "multipart inválido: {e}"
+                            )))
+                        }
                     }
                 }
-                Ok(None) => break,
-                Err(e) => {
-                    resultado = Err(ApiError::bad_request(format!("multipart inválido: {e}")));
-                    break;
+                drop(archivo);
+                if total == 0 {
+                    return Err(ApiError::bad_request("el archivo está vacío"));
+                }
+                tamano_archivo = Some(total);
+            }
+            Some("copias") if copias_json.is_none() => {
+                let texto = campo.text().await.map_err(|e| {
+                    ApiError::bad_request(format!("multipart inválido: {e}"))
+                })?;
+                if texto.len() > MAX_COPIAS_JSON {
+                    return Err(ApiError::bad_request(
+                        "el campo \"copias\" es demasiado grande",
+                    ));
+                }
+                copias_json = Some(texto);
+            }
+            _ => {
+                // Campo desconocido o repetido: se drena y se ignora.
+                loop {
+                    match campo.chunk().await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(e) => {
+                            return Err(ApiError::bad_request(format!(
+                                "multipart inválido: {e}"
+                            )))
+                        }
+                    }
                 }
             }
         }
-        drop(archivo);
-
-        if let Err(error) = resultado {
-            let _ = tokio::fs::remove_file(&ruta).await;
-            return Err(error);
-        }
-        if total == 0 {
-            let _ = tokio::fs::remove_file(&ruta).await;
-            return Err(ApiError::bad_request("el archivo está vacío"));
-        }
-
-        guardado = Some((nombre_disco, tipo));
-        break;
     }
 
-    let (nombre_disco, tipo) =
-        guardado.ok_or_else(|| ApiError::bad_request("falta el campo \"archivo\""))?;
-    let archivo_url = format!("/archivos/{nombre_disco}");
+    let tamano = tamano_archivo
+        .ok_or_else(|| ApiError::bad_request("falta el campo \"archivo\""))?;
+    let copias_json =
+        copias_json.ok_or_else(|| ApiError::bad_request("falta el campo \"copias\""))?;
+    let copias: Vec<CopiaEntrada> = serde_json::from_str(&copias_json).map_err(|_| {
+        ApiError::bad_request(
+            "el campo \"copias\" debe ser un array JSON de {destinatario_id, iv, ciphertext}",
+        )
+    })?;
+
+    let (sala_id, dm_para) = match destino {
+        DestinoArchivo::Sala(sala_id) => (Some(sala_id), None),
+        DestinoArchivo::Dm(otro_id) => (None, Some(otro_id)),
+    };
+    let mensaje_error = match destino {
+        DestinoArchivo::Sala(_) => {
+            "las copias deben ser exactamente para los miembros actuales de la sala"
+        }
+        DestinoArchivo::Dm(_) => "las copias deben ser exactamente para ti y para tu amigo",
+    };
 
     let mensaje = {
         let db = state.db();
-        match db::insertar_mensaje(&db, sala_id, usuario.id, "", Some(&archivo_url), Some(tipo)) {
+        // Revalidar al insertar: membresía/amistad y conjunto exacto.
+        let esperados = destinatarios_para_archivo(&db, usuario.id, destino)?;
+        validar_copias(&copias, &esperados, mensaje_error)?;
+
+        let archivo = db::insertar_archivo(
+            &db,
+            usuario.id,
+            sala_id,
+            dm_para,
+            nombre_disco,
+            tamano as i64,
+        )?;
+        match db::insertar_mensaje_cifrado(
+            &db,
+            sala_id,
+            dm_para,
+            usuario.id,
+            "archivo",
+            Some(archivo.id),
+            &copias,
+        ) {
             Ok(mensaje) => mensaje,
             Err(error) => {
-                // No dejar archivos huérfanos si falla el registro.
-                let ruta = state.uploads_dir.join(&nombre_disco);
-                tokio::spawn(async move {
-                    let _ = tokio::fs::remove_file(ruta).await;
-                });
+                // No dejar el registro del archivo huérfano; el blob lo
+                // borra quien llama al ver el error.
+                let _ = db::borrar_archivo(&db, archivo.id);
                 return Err(error.into());
             }
         }
     };
 
-    let payload = json!({ "tipo": "mensaje", "mensaje": mensaje }).to_string();
-    state.difundir_a_sala(sala_id, &payload);
-    Ok(Json(mensaje))
+    state.difundir_mensaje(&mensaje, &copias);
+    Ok(mensaje)
 }
 
-/// Sirve un archivo subido. Sin autenticación a propósito: las etiquetas
-/// `<img>`/`<video>` del navegador no pueden mandar el header Bearer.
-/// Los nombres en disco son aleatorios, así que la URL actúa como secreto.
-async fn servir_archivo(
+async fn subir_archivo_sala(
     State(state): State<AppState>,
-    Path(nombre): Path<String>,
-) -> ApiResult<Response> {
-    // Protección contra path traversal: solo un nombre simple, sin
-    // separadores ni "..", con caracteres seguros.
-    let nombre_seguro = !nombre.is_empty()
-        && !nombre.contains('/')
-        && !nombre.contains('\\')
-        && !nombre.contains("..")
-        && nombre
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
-    if !nombre_seguro {
-        return Err(ApiError::bad_request("nombre de archivo inválido"));
-    }
+    AuthUser(usuario): AuthUser,
+    Path(sala_id): Path<i64>,
+    multipart: Multipart,
+) -> ApiResult<Json<MensajeCifrado>> {
+    subir_archivo_comun(&state, &usuario, DestinoArchivo::Sala(sala_id), multipart).await
+}
 
-    let ruta = state.uploads_dir.join(&nombre);
-    // Segunda barrera: la ruta real debe quedar dentro de uploads/.
-    let base = tokio::fs::canonicalize(&state.uploads_dir)
-        .await
-        .map_err(|_| ApiError::not_found("el archivo no existe"))?;
-    let ruta_real = tokio::fs::canonicalize(&ruta)
-        .await
-        .map_err(|_| ApiError::not_found("el archivo no existe"))?;
-    if !ruta_real.starts_with(&base) || !ruta_real.is_file() {
+async fn subir_archivo_dm(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(otro_id): Path<i64>,
+    multipart: Multipart,
+) -> ApiResult<Json<MensajeCifrado>> {
+    subir_archivo_comun(&state, &usuario, DestinoArchivo::Dm(otro_id), multipart).await
+}
+
+/// Descarga del blob cifrado. Bearer obligatorio y autorización real:
+/// solo el autor o quien tiene copia del mensaje de ese archivo. Ser
+/// miembro de la sala NO basta (quien entró después no tiene copia ni
+/// la clave). Sin autorización se responde 404, igual que si no
+/// existiera, para no revelar qué ids hay. No existe ninguna ruta
+/// pública tipo `/archivos/{nombre}`.
+async fn descargar_archivo(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(archivo_id): Path<i64>,
+) -> ApiResult<Response> {
+    let nombre_disco = {
+        let db = state.db();
+        let archivo = db::obtener_archivo(&db, archivo_id)?
+            .ok_or_else(|| ApiError::not_found("el archivo no existe"))?;
+        if !db::usuario_puede_descargar(&db, archivo_id, usuario.id)? {
+            return Err(ApiError::not_found("el archivo no existe"));
+        }
+        archivo.nombre_disco
+    };
+
+    // Defensa en profundidad: el nombre viene de la BD (lo generamos
+    // nosotros), pero jamás debe poder salir de uploads/.
+    let nombre_seguro = !nombre_disco.is_empty()
+        && !nombre_disco.contains('/')
+        && !nombre_disco.contains('\\')
+        && !nombre_disco.contains("..");
+    if !nombre_seguro {
         return Err(ApiError::not_found("el archivo no existe"));
     }
-
-    let contenido = tokio::fs::read(&ruta_real)
+    let ruta = state.uploads_dir.join(&nombre_disco);
+    let contenido = tokio::fs::read(&ruta)
         .await
         .map_err(|_| ApiError::not_found("el archivo no existe"))?;
-
-    let extension = FsPath::new(&nombre)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.to_ascii_lowercase())
-        .unwrap_or_default();
-    let content_type = match extension.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        _ => "application/octet-stream",
-    };
 
     Ok((
         [
-            (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "private, max-age=86400"),
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "no-store"),
         ],
         contenido,
     )
         .into_response())
 }
 
-// --- Eventos ----------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Handlers REST: eventos cifrados (en grupo o en DM)
+// ---------------------------------------------------------------------------
 
-async fn listar_eventos(
+/// Eventos de una sala: solo los que tienen copia para mí.
+async fn listar_eventos_sala(
     State(state): State<AppState>,
     AuthUser(usuario): AuthUser,
     Path(sala_id): Path<i64>,
-) -> ApiResult<Json<Vec<Evento>>> {
+) -> ApiResult<Json<Vec<EventoCifrado>>> {
     let db = state.db();
     exigir_miembro(&db, sala_id, usuario.id)?;
-    Ok(Json(db::eventos_de_sala(&db, sala_id)?))
+    Ok(Json(db::eventos_de_sala_para(&db, sala_id, usuario.id)?))
 }
 
-async fn crear_evento(
+/// Eventos de un DM con un amigo: solo los que tienen copia para mí.
+async fn listar_eventos_dm(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(otro_id): Path<i64>,
+) -> ApiResult<Json<Vec<EventoCifrado>>> {
+    let db = state.db();
+    obtener_otro_usuario(&db, otro_id, false)?;
+    exigir_amistad(&db, usuario.id, otro_id)?;
+    Ok(Json(db::eventos_dm_para(&db, usuario.id, otro_id)?))
+}
+
+/// Crea un evento cifrado en una sala. El servidor solo usa `fecha_hora`
+/// (para el recordatorio); título/descripción van en las copias.
+async fn crear_evento_sala(
     State(state): State<AppState>,
     AuthUser(usuario): AuthUser,
     Path(sala_id): Path<i64>,
     Json(entrada): Json<CrearEvento>,
-) -> ApiResult<Json<Evento>> {
-    let titulo = entrada.titulo.trim().to_owned();
-    if titulo.is_empty() {
-        return Err(ApiError::bad_request("el título no puede estar vacío"));
+) -> ApiResult<Json<EventoCifrado>> {
+    if parsear_fecha(&entrada.fecha_hora).is_none() {
+        return Err(ApiError::bad_request(
+            "fecha_hora debe ser ISO 8601, p. ej. 2026-12-31T20:00:00-06:00",
+        ));
+    }
+    let evento = {
+        let db = state.db();
+        exigir_miembro(&db, sala_id, usuario.id)?;
+        let miembros = db::miembros_ids(&db, sala_id)?;
+        validar_copias(
+            &entrada.copias,
+            &miembros,
+            "las copias deben ser exactamente para los miembros actuales de la sala",
+        )?;
+        db::insertar_evento_cifrado(
+            &db,
+            Some(sala_id),
+            None,
+            usuario.id,
+            &entrada.fecha_hora,
+            &entrada.copias,
+        )?
+    };
+    state.difundir_evento("evento", &evento, &entrada.copias);
+    Ok(Json(evento))
+}
+
+/// Crea un evento cifrado en un DM. Exige amistad y copias exactamente
+/// para {autor, amigo}.
+async fn crear_evento_dm(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(otro_id): Path<i64>,
+    Json(entrada): Json<CrearEvento>,
+) -> ApiResult<Json<EventoCifrado>> {
+    if otro_id == usuario.id {
+        return Err(ApiError::bad_request(
+            "no puedes crear eventos contigo mismo",
+        ));
     }
     if parsear_fecha(&entrada.fecha_hora).is_none() {
         return Err(ApiError::bad_request(
             "fecha_hora debe ser ISO 8601, p. ej. 2026-12-31T20:00:00-06:00",
         ));
     }
-
     let evento = {
         let db = state.db();
-        exigir_miembro(&db, sala_id, usuario.id)?;
-        db::insertar_evento(
+        obtener_otro_usuario(&db, otro_id, true)?;
+        exigir_amistad(&db, usuario.id, otro_id)?;
+        validar_copias(
+            &entrada.copias,
+            &[usuario.id, otro_id],
+            "las copias deben ser exactamente para ti y para tu amigo",
+        )?;
+        db::insertar_evento_cifrado(
             &db,
-            sala_id,
-            &titulo,
-            entrada.descripcion.trim(),
-            &entrada.fecha_hora,
+            None,
+            Some(otro_id),
             usuario.id,
+            &entrada.fecha_hora,
+            &entrada.copias,
         )?
     };
-
-    let payload = json!({ "tipo": "evento", "evento": evento }).to_string();
-    state.difundir_a_sala(sala_id, &payload);
+    state.difundir_evento("evento", &evento, &entrada.copias);
     Ok(Json(evento))
 }
 
-/// Solo quien creó el evento puede borrarlo.
+/// Solo quien creó el evento puede borrarlo (borra también las copias).
 async fn borrar_evento(
     State(state): State<AppState>,
     AuthUser(usuario): AuthUser,
@@ -753,7 +1725,7 @@ async fn borrar_evento(
 }
 
 // ---------------------------------------------------------------------------
-// WebSocket
+// WebSocket (solo aprobados; difusión personalizada)
 // ---------------------------------------------------------------------------
 
 async fn ws_handler(
@@ -768,7 +1740,20 @@ async fn ws_handler(
         db::usuario_por_token(&db, token).ok().flatten()
     });
     match usuario {
-        Some(usuario) => upgrade.on_upgrade(move |socket| manejar_socket(socket, state, usuario)),
+        Some(usuario) if usuario.estado == "aprobado" => {
+            upgrade.on_upgrade(move |socket| manejar_socket(socket, state, usuario))
+        }
+        // Token válido pero cuenta no aprobada: el WS es solo para
+        // aprobados (el pendiente solo puede consultar /api/yo).
+        Some(usuario) => {
+            let mensaje = match usuario.estado.as_str() {
+                "pendiente" => "tu cuenta está pendiente de aprobación",
+                "rechazado" => "tu cuenta fue rechazada",
+                "desactivado" => "tu cuenta está desactivada",
+                _ => "tu cuenta no está aprobada",
+            };
+            ApiError::forbidden(mensaje).into_response()
+        }
         None => ApiError::unauthorized("token inválido").into_response(),
     }
 }
@@ -778,11 +1763,16 @@ async fn manejar_socket(socket: WebSocket, state: AppState, usuario: Usuario) {
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
     let conexion_id: u64 = rand::thread_rng().gen();
 
+    let ya_estaba_en_linea = state.esta_en_linea(usuario.id);
     state
         .clientes()
         .entry(usuario.id)
         .or_default()
         .push((conexion_id, tx.clone()));
+    if !ya_estaba_en_linea {
+        // Primera conexión: avisar a sus amigos (solo a ellos).
+        state.difundir_presencia_amigos(usuario.id, true);
+    }
 
     // Tarea que vuelca el canal interno al socket.
     let tarea_envio = tokio::spawn(async move {
@@ -796,6 +1786,19 @@ async fn manejar_socket(socket: WebSocket, state: AppState, usuario: Usuario) {
     while let Some(resultado) = receptor_ws.next().await {
         match resultado {
             Ok(Message::Text(texto)) => {
+                // Revalidar en cada mensaje: si el admin desactivó la
+                // cuenta con el socket abierto, se corta aquí (además
+                // de borrarle las sesiones y cerrarle las conexiones).
+                let sigue_aprobado = {
+                    let db = state.db();
+                    db::usuario_por_id(&db, usuario.id)
+                        .ok()
+                        .flatten()
+                        .map_or(false, |u| u.estado == "aprobado")
+                };
+                if !sigue_aprobado {
+                    break;
+                }
                 procesar_mensaje_ws(&state, &usuario, texto.as_str());
             }
             Ok(Message::Ping(datos)) => {
@@ -819,13 +1822,17 @@ async fn manejar_socket(socket: WebSocket, state: AppState, usuario: Usuario) {
     drop(tx);
     tarea_envio.abort();
 
-    // Avisar la nueva presencia en las salas del usuario.
-    let salas: Vec<Sala> = {
-        let db = state.db();
-        db::salas_de_usuario(&db, usuario.id).unwrap_or_default()
-    };
-    for sala in salas {
-        state.difundir_presencia(sala.id);
+    if !state.esta_en_linea(usuario.id) {
+        // Última conexión: avisar a sus amigos y refrescar la presencia
+        // (personalizada) en sus salas.
+        state.difundir_presencia_amigos(usuario.id, false);
+        let salas: Vec<Sala> = {
+            let db = state.db();
+            db::salas_de_usuario(&db, usuario.id).unwrap_or_default()
+        };
+        for sala in salas {
+            state.difundir_presencia(sala.id);
+        }
     }
 }
 
@@ -835,6 +1842,14 @@ fn enviar_error_ws(state: &AppState, usuario_id: i64, mensaje: &str) {
     state.enviar_a_usuario(usuario_id, &payload);
 }
 
+/// Mensajes entrantes del cliente. Solo dos:
+/// - `{tipo:"entrar_sala", sala_id}`: pide la presencia de la sala (se
+///   difunde personalizada: cada quien ve solo a sus amigos conectados).
+/// - `{tipo:"senal", para, sala_id?, datos}`: señalización WebRTC e
+///   invitaciones de llamada. Exige amistad aceptada entre ambos; si
+///   viene `sala_id`, además ambos deben ser miembros de esa sala.
+/// Los mensajes de chat NO viajan por WS: van por REST cifrados con
+/// fan-out (`POST .../mensajes`), y el servidor los difunde por aquí.
 fn procesar_mensaje_ws(state: &AppState, usuario: &Usuario, texto: &str) {
     let valor: Value = match serde_json::from_str(texto) {
         Ok(valor) => valor,
@@ -845,87 +1860,6 @@ fn procesar_mensaje_ws(state: &AppState, usuario: &Usuario, texto: &str) {
     };
 
     match valor.get("tipo").and_then(Value::as_str) {
-        // {tipo:"mensaje", sala_id, texto}
-        Some("mensaje") => {
-            let sala_id = valor.get("sala_id").and_then(Value::as_i64);
-            let texto_mensaje = valor
-                .get("texto")
-                .and_then(Value::as_str)
-                .map(|t| t.trim().to_owned());
-            let (sala_id, texto_mensaje) = match (sala_id, texto_mensaje) {
-                (Some(sala_id), Some(texto)) if !texto.is_empty() => (sala_id, texto),
-                _ => {
-                    enviar_error_ws(state, usuario.id, "faltan sala_id o texto");
-                    return;
-                }
-            };
-            if texto_mensaje.chars().count() > 4000 {
-                enviar_error_ws(state, usuario.id, "el mensaje es demasiado largo");
-                return;
-            }
-
-            let mensaje = {
-                let db = state.db();
-                if let Err(error) = exigir_miembro(&db, sala_id, usuario.id) {
-                    enviar_error_ws(state, usuario.id, &error.1);
-                    return;
-                }
-                match db::insertar_mensaje(&db, sala_id, usuario.id, &texto_mensaje, None, None) {
-                    Ok(mensaje) => mensaje,
-                    Err(error) => {
-                        eprintln!("error guardando mensaje: {error}");
-                        enviar_error_ws(state, usuario.id, "no se pudo guardar el mensaje");
-                        return;
-                    }
-                }
-            };
-            let payload = json!({ "tipo": "mensaje", "mensaje": mensaje }).to_string();
-            state.difundir_a_sala(sala_id, &payload);
-        }
-
-        // {tipo:"senal", sala_id, para, datos} — señalización WebRTC e
-        // invitaciones de llamada; `datos` es JSON libre del cliente
-        // ({clase:"invitacion"|"aceptar"|"rechazar"|"colgar"|"offer"|"answer"|"ice", ...}).
-        Some("senal") => {
-            let sala_id = valor.get("sala_id").and_then(Value::as_i64);
-            let para = valor.get("para").and_then(Value::as_i64);
-            let datos = valor.get("datos").cloned().unwrap_or(Value::Null);
-            let (sala_id, para) = match (sala_id, para) {
-                (Some(sala_id), Some(para)) => (sala_id, para),
-                _ => {
-                    enviar_error_ws(state, usuario.id, "faltan sala_id o para");
-                    return;
-                }
-            };
-
-            {
-                let db = state.db();
-                // Ambos deben ser miembros de la sala indicada.
-                let ambos_miembros = exigir_miembro(&db, sala_id, usuario.id).is_ok()
-                    && db::es_miembro(&db, sala_id, para).unwrap_or(false);
-                if !ambos_miembros {
-                    enviar_error_ws(
-                        state,
-                        usuario.id,
-                        "ambos usuarios deben ser miembros de la sala",
-                    );
-                    return;
-                }
-            }
-
-            let payload = json!({
-                "tipo": "senal",
-                "de": usuario.id,
-                "de_nombre": usuario.nombre,
-                "sala_id": sala_id,
-                "datos": datos,
-            })
-            .to_string();
-            if !state.enviar_a_usuario(para, &payload) {
-                enviar_error_ws(state, usuario.id, "el usuario destino no está conectado");
-            }
-        }
-
         // {tipo:"entrar_sala", sala_id}
         Some("entrar_sala") => {
             let sala_id = match valor.get("sala_id").and_then(Value::as_i64) {
@@ -945,6 +1879,77 @@ fn procesar_mensaje_ws(state: &AppState, usuario: &Usuario, texto: &str) {
             state.difundir_presencia(sala_id);
         }
 
+        // {tipo:"senal", para, sala_id?, datos} — `datos` es JSON libre
+        // del cliente ({clase:"invitacion"|"aceptar"|"rechazar"|"colgar"|
+        // "offer"|"answer"|"ice", ...}). Solo entre amigos aceptados:
+        // sin amistad no hay llamadas, ni siquiera compartiendo sala.
+        Some("senal") => {
+            let para = valor.get("para").and_then(Value::as_i64);
+            let sala_id = match valor.get("sala_id") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_i64() {
+                    Some(sala_id) => Some(sala_id),
+                    None => {
+                        enviar_error_ws(state, usuario.id, "sala_id no es válido");
+                        return;
+                    }
+                },
+            };
+            let datos = valor.get("datos").cloned().unwrap_or(Value::Null);
+            let para = match para {
+                Some(para) if para != usuario.id => para,
+                _ => {
+                    enviar_error_ws(state, usuario.id, "falta para o es uno mismo");
+                    return;
+                }
+            };
+
+            {
+                let db = state.db();
+                let destino_aprobado = db::usuario_por_id(&db, para)
+                    .ok()
+                    .flatten()
+                    .map_or(false, |u| u.estado == "aprobado");
+                if !destino_aprobado {
+                    enviar_error_ws(state, usuario.id, "el usuario destino no está disponible");
+                    return;
+                }
+                if let Err(error) = exigir_amistad(&db, usuario.id, para) {
+                    enviar_error_ws(state, usuario.id, &error.1);
+                    return;
+                }
+                if let Some(sala_id) = sala_id {
+                    let ambos_miembros = exigir_miembro(&db, sala_id, usuario.id).is_ok()
+                        && db::es_miembro(&db, sala_id, para).unwrap_or(false);
+                    if !ambos_miembros {
+                        enviar_error_ws(
+                            state,
+                            usuario.id,
+                            "ambos usuarios deben ser miembros de la sala",
+                        );
+                        return;
+                    }
+                }
+            }
+
+            let payload = json!({
+                "tipo": "senal",
+                "de": usuario.id,
+                "de_nombre": usuario.nombre,
+                "sala_id": sala_id,
+                "datos": datos,
+            })
+            .to_string();
+            if !state.enviar_a_usuario(para, &payload) {
+                enviar_error_ws(state, usuario.id, "el usuario destino no está conectado");
+            }
+        }
+
+        Some("mensaje") => enviar_error_ws(
+            state,
+            usuario.id,
+            "los mensajes se envían por REST cifrados (POST /api/salas/{id}/mensajes o /api/dm/{usuario_id}/mensajes)",
+        ),
         _ => enviar_error_ws(state, usuario.id, "tipo de mensaje no reconocido"),
     }
 }
@@ -955,7 +1960,8 @@ fn procesar_mensaje_ws(state: &AppState, usuario: &Usuario, texto: &str) {
 
 /// Cada 60 segundos busca eventos sin avisar que empiecen en los próximos
 /// 15 minutos, los marca como avisados y difunde
-/// `{tipo:"recordatorio", evento}` a los miembros conectados de la sala.
+/// `{tipo:"recordatorio", evento}` personalizado a cada destinatario con
+/// copia (en grupo o en DM). El servidor solo usa `fecha_hora`.
 async fn tarea_recordatorios(state: AppState) {
     let mut intervalo = tokio::time::interval(Duration::from_secs(60));
     loop {
@@ -968,7 +1974,7 @@ async fn tarea_recordatorios(state: AppState) {
         // revisarlo eternamente. Dentro de esa ventana sí se avisa tarde.
         let demasiado_tarde = ahora - chrono::Duration::minutes(15);
 
-        let mut por_avisar: Vec<Evento> = Vec::new();
+        let mut por_avisar: Vec<db::EventoBase> = Vec::new();
         {
             let db = state.db();
             let pendientes = match db::eventos_sin_avisar(&db) {
@@ -994,9 +2000,30 @@ async fn tarea_recordatorios(state: AppState) {
         }
 
         for evento in por_avisar {
-            let sala_id = evento.sala_id;
-            let payload = json!({ "tipo": "recordatorio", "evento": evento }).to_string();
-            state.difundir_a_sala(sala_id, &payload);
+            let copias: Vec<CopiaEntrada> = {
+                let db = state.db();
+                db::copias_de_evento(&db, evento.id).unwrap_or_default()
+            };
+            // Vista base con la copia del creador; difundir_evento pone
+            // la copia de cada destinatario y recalcula dm_con.
+            let copia_creador = copias
+                .iter()
+                .find(|c| c.destinatario_id == evento.creado_por);
+            let Some(copia_creador) = copia_creador else {
+                continue;
+            };
+            let evento_vista = EventoCifrado {
+                id: evento.id,
+                sala_id: evento.sala_id,
+                // Vista del creador: en DM, el "otro" es dm_para.
+                dm_con: evento.dm_para,
+                fecha_hora: evento.fecha_hora.clone(),
+                creado_por: evento.creado_por,
+                creado_en: evento.creado_en.clone(),
+                iv: copia_creador.iv.clone(),
+                ciphertext: copia_creador.ciphertext.clone(),
+            };
+            state.difundir_evento("recordatorio", &evento_vista, &copias);
         }
     }
 }
@@ -1016,6 +2043,12 @@ async fn main() {
     let ruta_db = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "mensajeria.db".to_owned());
     let uploads_dir =
         PathBuf::from(std::env::var("UPLOADS_DIR").unwrap_or_else(|_| "uploads".to_owned()));
+    // Admin por entorno (opcional): quien se registre con ese nombre
+    // entra admin+aprobado, y si ya existe se promueve al arrancar.
+    let admin_usuario = std::env::var("ADMIN_USUARIO")
+        .ok()
+        .map(|valor| valor.trim().to_owned())
+        .filter(|valor| !valor.is_empty());
 
     std::fs::create_dir_all(&uploads_dir)
         .unwrap_or_else(|e| panic!("no se pudo crear {}: {e}", uploads_dir.display()));
@@ -1023,32 +2056,89 @@ async fn main() {
     let conexion = Connection::open(&ruta_db)
         .unwrap_or_else(|e| panic!("no se pudo abrir la base de datos {ruta_db}: {e}"));
     db::crear_esquema(&conexion).expect("no se pudo crear el esquema de la base de datos");
+    if let Some(admin) = &admin_usuario {
+        match db::promover_admin_por_nombre(&conexion, admin) {
+            Ok(true) => println!("ADMIN_USUARIO: {admin} promovido a admin aprobado"),
+            Ok(false) => {
+                println!("ADMIN_USUARIO: {admin} aún no existe; será admin al registrarse")
+            }
+            Err(e) => eprintln!("ADMIN_USUARIO: error promoviendo a {admin}: {e}"),
+        }
+    }
 
     let state = AppState {
         db: Arc::new(Mutex::new(conexion)),
         uploads_dir,
         clientes: Arc::new(Mutex::new(HashMap::new())),
+        admin_usuario,
     };
 
     tokio::spawn(tarea_recordatorios(state.clone()));
 
+    // OJO: todos los parámetros de ruta se llaman {id} aunque en el
+    // contrato se lean {usuario_id}/{solicitud_id}: axum/matchit entra en
+    // pánico si dos rutas usan nombres distintos en la misma posición
+    // (p. ej. /api/amigos/{solicitud_id}/aceptar y /api/amigos/{usuario_id}).
+    // La URL es la misma; el nombre solo vive en el código.
     let app = Router::new()
         .route("/api/salud", get(salud))
         .route("/api/registro", post(registro))
         .route("/api/login", post(login))
+        .route("/api/yo", get(yo))
+        .route("/api/clave-publica", post(publicar_clave_publica))
+        .route("/api/admin/invitaciones", post(crear_invitacion))
+        .route("/api/admin/usuarios", get(listar_usuarios_admin))
+        .route("/api/admin/usuarios/{id}/aprobar", post(aprobar_usuario))
+        .route("/api/admin/usuarios/{id}/rechazar", post(rechazar_usuario))
+        .route(
+            "/api/admin/usuarios/{id}/desactivar",
+            post(desactivar_usuario),
+        )
+        .route("/api/admin/usuarios/{id}/activar", post(activar_usuario))
+        .route("/api/usuarios/buscar", get(buscar_usuario))
+        .route("/api/amigos/solicitar", post(solicitar_amistad))
+        .route("/api/amigos", get(listar_amigos))
+        .route("/api/amigos/{id}/aceptar", post(aceptar_amistad))
+        .route("/api/amigos/{id}/rechazar", post(rechazar_amistad))
+        .route("/api/amigos/{id}", delete(eliminar_amigo))
+        .route("/api/conversaciones", get(listar_conversaciones))
         .route("/api/salas", post(crear_sala).get(listar_salas))
         .route("/api/salas/unirse", post(unirse_a_sala))
-        .route("/api/salas/{id}/mensajes", get(historial_mensajes))
+        .route("/api/salas/{id}/miembros", get(miembros_sala))
+        .route(
+            "/api/salas/{id}/mensajes",
+            get(historial_mensajes_sala)
+                .post(enviar_mensaje_sala)
+                .layer(DefaultBodyLimit::max(LIMITE_CUERPO_COPIAS)),
+        )
         .route(
             "/api/salas/{id}/archivos",
-            post(subir_archivo).layer(DefaultBodyLimit::max(LIMITE_CUERPO)),
+            post(subir_archivo_sala).layer(DefaultBodyLimit::max(LIMITE_CUERPO_MULTIPART)),
         )
         .route(
             "/api/salas/{id}/eventos",
-            get(listar_eventos).post(crear_evento),
+            get(listar_eventos_sala)
+                .post(crear_evento_sala)
+                .layer(DefaultBodyLimit::max(LIMITE_CUERPO_COPIAS)),
         )
+        .route(
+            "/api/dm/{id}/mensajes",
+            get(historial_mensajes_dm)
+                .post(enviar_mensaje_dm)
+                .layer(DefaultBodyLimit::max(LIMITE_CUERPO_COPIAS)),
+        )
+        .route(
+            "/api/dm/{id}/archivos",
+            post(subir_archivo_dm).layer(DefaultBodyLimit::max(LIMITE_CUERPO_MULTIPART)),
+        )
+        .route(
+            "/api/dm/{id}/eventos",
+            get(listar_eventos_dm)
+                .post(crear_evento_dm)
+                .layer(DefaultBodyLimit::max(LIMITE_CUERPO_COPIAS)),
+        )
+        .route("/api/archivos/{id}", get(descargar_archivo))
         .route("/api/eventos/{id}", delete(borrar_evento))
-        .route("/archivos/{nombre}", get(servir_archivo))
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
         .with_state(state);
