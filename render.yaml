@@ -1,0 +1,33 @@
+# Blueprint de Render: despliega el servidor como Web Service Docker.
+# Uso: en Render, New > Blueprint, conecta el repo y Render lee este archivo.
+# También puedes crear el Web Service a mano apuntando a servidor/Dockerfile.
+#
+# OJO con el plan gratuito (ver README, sección "Desplegar en Render"):
+# - El servicio se duerme tras ~15 min sin tráfico y tarda en despertar.
+# - El filesystem es efímero: la base SQLite y las fotos/videos subidas
+#   se pierden en cada reinicio/redeploy. Para datos que duren, usa
+#   Postgres de Render y/o un disco persistente (de pago), o guarda los
+#   medios en almacenamiento externo (Cloudflare R2, Supabase Storage).
+
+services:
+  - type: web
+    name: mensajeria-servidor
+    runtime: docker
+    plan: free
+    region: oregon # cambia por la región más cercana a ti
+    dockerfilePath: ./servidor/Dockerfile
+    dockerContext: ./servidor
+    healthCheckPath: /api/salud
+    envVars:
+      # Render inyecta PORT automáticamente; el servidor lo lee de ahí.
+      # Estas dos rutas viven en el filesystem efímero del plan gratuito.
+      - key: DATABASE_PATH
+        value: /app/mensajeria.db
+      - key: UPLOADS_DIR
+        value: /app/uploads
+    # Para persistencia real (planes de pago), descomenta el disco y
+    # apunta DATABASE_PATH y UPLOADS_DIR dentro de /var/data:
+    # disk:
+    #   name: datos-mensajeria
+    #   mountPath: /var/data
+    #   sizeGB: 1
