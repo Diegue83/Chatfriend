@@ -1,9 +1,73 @@
 # servidor-mensajeria
 
-Servidor Rust (axum 0.8 + tokio + SQLite vía rusqlite) del prototipo de
-mensajería: cuentas con token, salas con código de invitación, mensajes en
-tiempo real por WebSocket, subida de fotos/videos, eventos con recordatorio
-y señalización WebRTC para llamadas.
+Servidor Rust (axum 0.8 + tokio + SQLite vía rusqlite) de Chatfriend:
+cuentas con acceso limitado, conversaciones privadas 1 a 1 entre amigos
+aceptados y chats grupales (salas), todo con **cifrado extremo a extremo
+(E2EE) por fan-out**: el cliente cifra una copia por destinatario y el
+servidor solo guarda y difunde `iv` + `ciphertext` opacos. Incluye
+archivos cifrados, eventos cifrados con recordatorio (en grupo o en DM)
+y señalización WebRTC para llamadas solo entre amigos.
+
+## Modelo de seguridad
+
+### Lo que el servidor NO ve
+
+- El texto de ningún mensaje: no hay columna de texto plano en la BD.
+  Cada mensaje guarda una fila en `copias_mensaje` por destinatario con
+  su `iv`/`ciphertext`; el servidor no tiene ninguna clave privada.
+- El contenido, nombre, mime ni tipo de los archivos: en disco va un
+  blob cifrado opaco con nombre aleatorio `.bin`. La clave del archivo
+  y sus metadatos viajan dentro del plaintext de cada copia del mensaje
+  tipo `"archivo"`.
+- El título ni la descripción de los eventos: van cifrados en
+  `copias_evento`. El servidor solo usa `fecha_hora` y la conversación
+  para disparar el recordatorio.
+- Las claves privadas: nunca salen del dispositivo. El servidor solo
+  guarda la clave pública (JWK en JSON, string opaco) que cada usuario
+  publica en `POST /api/clave-publica` para que los demás le cifren.
+
+### Lo que el servidor SÍ ve (metadatos)
+
+Nombres de usuario y de sala, códigos públicos e invitaciones, quién es
+amigo de quién, quién pertenece a qué sala, quién escribió a quién y
+cuándo, fechas/horas de eventos, tamaños de archivo y claves públicas.
+Es decir: el contenido está cifrado, pero el grafo social y los tiempos
+no. Tenlo en cuenta antes de desplegarlo en un hosting ajeno.
+
+### Reglas que el servidor valida siempre
+
+- **Acceso limitado**: solo usuarios `aprobado` usan la API y el WS.
+  Un `pendiente` con token válido solo puede consultar `GET /api/yo`.
+  `rechazado`/`desactivado` no pueden ni entrar (403 en login).
+- **Fan-out exacto**: en cada mensaje/evento/archivo, el conjunto de
+  destinatarios de `copias` debe ser exactamente los miembros actuales
+  de la sala (autor incluido, con copia para sí mismo) o exactamente
+  `{autor, amigo}` en DM. Ni copias para terceros ni miembros sin copia.
+- **Historial por copia**: solo ves mensajes/eventos de los que tienes
+  copia. Quien entra tarde a un grupo no ve lo anterior (nadie cifró
+  una copia para él) y tampoco puede descargar archivos anteriores.
+- **Archivos sin URLs públicas**: no existe `/archivos/{nombre}`. La
+  descarga exige Bearer y ser el autor o tener copia del mensaje que
+  adjunta el archivo; si no, 404 (igual que si no existiera).
+- **Solo amigos**: DM, eventos en DM, llamadas (`senal`) y presencia
+  (verse en línea) exigen amistad aceptada. Compartir sala no basta
+  para llamarse ni para saber si el otro está conectado: la presencia
+  de sala se difunde personalizada por receptor.
+- **Desactivar corta todo**: se borran las sesiones del usuario, se le
+  cierran los WebSocket abiertos y cada mensaje WS revalida el estado.
+
+### Límites honestos del modelo
+
+- La clave pública la sirve el servidor: un servidor malicioso podría
+  sustituirla y leer lo que te cifren a partir de ahí (ataque MITM
+  clásico sin verificación de claves). Para mitigarlo, los clientes
+  deberían mostrar la huella de la clave y permitir verificarla fuera
+  de banda; el servidor no puede resolver eso solo.
+- La señalización WebRTC (`senal.datos`) viaja en claro por el servidor
+  (SDP/ICE): el contenido de la llamada lo cifra WebRTC (DTLS-SRTP),
+  pero el servidor ve IPs y metadatos de la llamada.
+- Las sesiones no caducan y no hay endpoint de logout.
+- CORS permisivo para desarrollo.
 
 ## Ejecutar
 
@@ -15,41 +79,250 @@ cargo run --release
 Escucha en `0.0.0.0:$PORT` (Render inyecta `PORT`; sin esa variable usa
 8080). Variables de entorno opcionales:
 
-| Variable        | Defecto         | Descripción                    |
-| --------------- | --------------- | ------------------------------ |
-| `PORT`          | `8080`          | Puerto de escucha              |
-| `DATABASE_PATH` | `mensajeria.db` | Archivo SQLite (se crea solo)  |
-| `UPLOADS_DIR`   | `uploads`       | Carpeta de archivos subidos    |
+| Variable        | Defecto         | Descripción                                                                 |
+| --------------- | --------------- | --------------------------------------------------------------------------- |
+| `PORT`          | `8080`          | Puerto de escucha                                                           |
+| `DATABASE_PATH` | `mensajeria.db` | Archivo SQLite (se crea solo)                                               |
+| `UPLOADS_DIR`   | `uploads`       | Carpeta de blobs cifrados                                                   |
+| `ADMIN_USUARIO` | _(sin poner)_   | Nombre que entra como admin+aprobado al registrarse; si ya existe en la BD, se promueve a admin+aprobado en cada arranque |
+
+## Objetos
+
+```jsonc
+// Usuario
+{ "id": 1, "nombre": "Diego", "codigo_publico": "CF-7K2QX9",
+  "estado": "pendiente" | "aprobado" | "rechazado" | "desactivado",
+  "es_admin": false, "clave_publica": "<JWK JSON como string>" | null }
+
+// Sala (grupo)
+{ "id": 1, "nombre": "Familia", "codigo": "ABC234" }
+
+// MensajeCifrado: siempre lleva MI copia (iv/ciphertext propios).
+// En grupo: sala_id con valor, dm_con null. En DM: sala_id null,
+// dm_con = id del otro usuario desde mi punto de vista.
+{ "id": 10, "sala_id": 1, "dm_con": null, "autor_id": 2,
+  "autor_nombre": "Ana", "tipo": "texto" | "archivo",
+  "archivo_id": null, "iv": "<base64>", "ciphertext": "<base64>",
+  "creado_en": "2026-12-30T20:00:00+00:00" }
+
+// EventoCifrado: igual, con mi copia; sala_id/dm_con según conversación.
+{ "id": 3, "sala_id": null, "dm_con": 2,
+  "fecha_hora": "2026-12-31T20:00:00-06:00", "creado_por": 1,
+  "creado_en": "...", "iv": "<base64>", "ciphertext": "<base64>" }
+
+// Copia (lo que manda el cliente en el array "copias")
+{ "destinatario_id": 2, "iv": "<base64>", "ciphertext": "<base64>" }
+```
+
+Límites de las copias: máximo 500 destinatarios, `iv` base64 de hasta
+128 caracteres, `ciphertext` base64 de hasta 64 KB por copia. Se acepta
+base64 estándar y url-safe. Los códigos (`CF-…`, `INV-…`, código de
+sala) se comparan sin distinguir mayúsculas.
 
 ## API
 
 Autenticación: `Authorization: Bearer <token>` en todo salvo
-`/api/salud`, `/api/registro`, `/api/login` y `/archivos/<nombre>`
-(las etiquetas `<img>`/`<video>` no pueden mandar headers; los nombres en
-disco son aleatorios). En WebSocket el token va en la query: `/ws?token=...`.
-Errores siempre como `{ "error": "..." }`.
+`/api/salud`, `/api/registro` y `/api/login`. En WebSocket el token va
+en la query: `/ws?token=...`. Errores siempre como `{ "error": "..." }`
+en español. Salvo el registro (201), las respuestas de éxito son 200.
+
+### Cuentas y acceso
 
 - `GET /api/salud` → `{ok:true}`
-- `POST /api/registro {nombre, clave}` → `201 {token, usuario:{id,nombre}}`; `409` si el nombre existe (sin distinguir mayúsculas). Clave mínima: 4 caracteres.
-- `POST /api/login {nombre, clave}` → `{token, usuario}`; `401` si falla.
-- `POST /api/salas {nombre}` → `{id, nombre, codigo}` (código de 6 caracteres).
-- `POST /api/salas/unirse {codigo}` → la sala; `404` si el código no existe. Unirse dos veces no es error.
-- `GET /api/salas` → salas del usuario.
-- `GET /api/salas/{id}/mensajes` → historial (solo miembros; `403` si no, `404` si la sala no existe). En mensajes de archivo, `texto` es `""`; en mensajes de texto, `archivo_url`/`archivo_tipo` son `null`.
-- `POST /api/salas/{id}/archivos` multipart, campo `archivo` → mensaje creado. Solo jpg/png/gif/webp/mp4/webm/mov (por extensión y content-type), máximo 50 MB (`413` si se pasa).
-- `GET /archivos/{nombre}` → el archivo, con su content-type.
-- `GET /api/salas/{id}/eventos` → eventos ordenados por fecha.
-- `POST /api/salas/{id}/eventos {titulo, descripcion?, fecha_hora}` → evento creado y difundido por WS. `fecha_hora` en ISO 8601 (con zona, p. ej. `2026-12-31T20:00:00-06:00`; sin zona se interpreta UTC).
-- `DELETE /api/eventos/{id}` → `{ok:true}`; solo quien lo creó (`403` si no).
+- `POST /api/registro {nombre, clave, codigo_invitacion?}` →
+  `201 {token, usuario}`; `409` si el nombre existe (sin distinguir
+  mayúsculas); clave mínima 4 caracteres. Reglas de estado inicial:
+  - Primer usuario de la BD → `aprobado` + admin.
+  - Nombre igual a `ADMIN_USUARIO` (sin distinguir mayúsculas) →
+    `aprobado` + admin.
+  - Con `codigo_invitacion` válido y sin usar → `aprobado` y el código
+    se consume (un solo uso). Código inválido o ya usado → `400`
+    (también si eras el primero/admin).
+  - Sin código → `pendiente`, a la espera de aprobación del admin.
+  - En todos los casos se genera el `codigo_publico` (`CF-XXXXXX`,
+    único, inmutable) y se devuelve token: el pendiente puede entrar a
+    consultar su estado, pero nada más.
+- `POST /api/login {nombre, clave}` → `{token, usuario}`; `401` si
+  falla; el pendiente sí entra (token limitado); `rechazado` y
+  `desactivado` → `403` aunque la clave sea correcta.
+- `GET /api/yo` → mi `Usuario`. Vale también para pendientes.
+- `POST /api/clave-publica {clave_publica}` → mi `Usuario` actualizado.
+  Solo aprobados. `clave_publica` es el JWK en JSON como string opaco
+  (máx. ~2 KB; se valida que parsea como JSON).
 
-WebSocket `/ws?token=<token>`, mensajes JSON:
+### Admin (solo `es_admin`)
 
-- Entrante `{tipo:"mensaje", sala_id, texto}` → se guarda y se difunde a los miembros conectados (incluido el autor, como eco): `{tipo:"mensaje", mensaje:{...}}`.
-- Entrante `{tipo:"senal", sala_id, para, datos}` → reenvía `{tipo:"senal", de, de_nombre, sala_id, datos}` al usuario destino si está conectado (ambos deben ser miembros de la sala). `datos` es libre: `{clase:"invitacion"|"aceptar"|"rechazar"|"colgar"|"offer"|"answer"|"ice", ...}`.
-- Entrante `{tipo:"entrar_sala", sala_id}` → difunde `{tipo:"presencia", sala_id, usuarios:[{id,nombre}]}` con los miembros conectados. La presencia también se redifunde cuando alguien se desconecta.
-- Saliente `{tipo:"evento", evento}` al crear un evento.
-- Saliente `{tipo:"recordatorio", evento}` cuando un evento empieza en ≤15 minutos (revisión cada 60 s).
-- Saliente `{tipo:"error", error}` solo al autor cuando un mensaje WS es inválido (p. ej. destino de `senal` no conectado).
+- `POST /api/admin/invitaciones` → `{codigo:"INV-XXXXXX"}` de un solo uso.
+- `GET /api/admin/usuarios` → `[Usuario]` en orden de registro.
+- `POST /api/admin/usuarios/{id}/aprobar` → `Usuario`. Pendiente o
+  rechazado → aprobado (si ya estaba aprobado, sin cambio; si está
+  desactivado, `400`: usa activar).
+- `POST /api/admin/usuarios/{id}/rechazar` → `Usuario`. Solo
+  pendientes (`400` si no); se borran sus sesiones.
+- `POST /api/admin/usuarios/{id}/desactivar` → `Usuario`. No puedes
+  desactivarte a ti mismo (`400`); se borran sus sesiones y se le
+  cierran los WebSocket.
+- `POST /api/admin/usuarios/{id}/activar` → `Usuario`. Desactivado →
+  aprobado (si ya estaba aprobado, sin cambio; pendiente/rechazado →
+  `400`: usa aprobar).
+
+### Amigos
+
+- `GET /api/usuarios/buscar?codigo=CF-XXXXXX` →
+  `{usuario, relacion:"ninguna"|"amigos"|"enviada"|"recibida"}`.
+  Solo coincidencia exacta del código público, solo usuarios aprobados,
+  nunca uno mismo; en cualquier otro caso `404` sin revelar si existe.
+  No hay búsqueda por nombre ni listado de gente.
+- `POST /api/amigos/solicitar {codigo_publico}` →
+  `{ok:true, estado:"pendiente"|"aceptada"}`. Si el otro ya te había
+  solicitado, se acepta automáticamente (`"aceptada"`). Repetir es
+  idempotente. Avisa por WS a la otra parte con `{tipo:"amistad",...}`.
+- `GET /api/amigos` →
+  `{amigos:[Usuario + en_linea], recibidas:[{solicitud_id, usuario}],
+    enviadas:[{solicitud_id, usuario}]}`.
+  `en_linea` solo se revela entre amigos aceptados.
+- `POST /api/amigos/{solicitud_id}/aceptar` → `{ok:true}`. Solo el
+  destinatario de la solicitud. Avisa por WS al solicitante.
+- `POST /api/amigos/{solicitud_id}/rechazar` → `{ok:true}`. Solo el
+  destinatario; borra la solicitud (se puede volver a pedir) y no avisa.
+- `DELETE /api/amigos/{usuario_id}` → `{ok:true}`. Elimina la amistad
+  (o cancela una solicitud pendiente con ese usuario); idempotente.
+
+### Conversaciones
+
+- `GET /api/conversaciones` → lista propia mezclando DM y grupos,
+  ordenada por actividad reciente descendente:
+  ```jsonc
+  [{ "tipo": "dm",    "id": 2, "nombre": "Ana", "codigo": null,
+     "codigo_publico": "CF-7K2QX9", "en_linea": true,
+     "ultimo_mensaje_en": "2026-12-30T20:00:00+00:00" },
+   { "tipo": "grupo", "id": 1, "nombre": "Familia", "codigo": "ABC234",
+     "codigo_publico": null, "en_linea": null,
+     "ultimo_mensaje_en": null }]
+  ```
+  En DM, `id` es el `usuario_id` del amigo; en grupo, el `sala_id`.
+  Incluye DM con todos los amigos aceptados aunque aún no haya mensajes
+  (`ultimo_mensaje_en: null`, al final) y todos los grupos donde soy
+  miembro. La actividad es el último mensaje del que tengo copia.
+
+### Salas (grupos)
+
+- `POST /api/salas {nombre}` → `{id, nombre, codigo}` (código de 6
+  caracteres sin ambiguos). Solo aprobados.
+- `POST /api/salas/unirse {codigo}` → la sala; `404` si el código no
+  existe. Unirse dos veces no es error. Un miembro nuevo no ve el
+  historial anterior a su entrada.
+- `GET /api/salas` → mis salas.
+- `GET /api/salas/{id}/miembros` → `[Usuario]` (solo miembros). Incluye
+  la clave pública de cada uno para cifrarle su copia.
+
+### Mensajes cifrados
+
+- `POST /api/salas/{id}/mensajes {copias:[Copia]}` → `MensajeCifrado`
+  con mi copia. Exige ser miembro y que los destinatarios sean
+  exactamente los miembros actuales (yo incluido). Difunde por WS a
+  cada destinatario su copia: `{tipo:"mensaje", mensaje}`.
+- `POST /api/dm/{usuario_id}/mensajes {copias:[Copia]}` → igual, pero
+  exige amistad aceptada y destinatarios exactamente `{yo, amigo}`.
+- `GET /api/salas/{id}/mensajes` → `[MensajeCifrado]` solo con mi
+  copia, en orden de envío. Solo miembros (`403` si no, `404` si la
+  sala no existe).
+- `GET /api/dm/{usuario_id}/mensajes` → `[MensajeCifrado]` del DM, solo
+  mis copias. Exige amistad aceptada.
+
+### Archivos cifrados
+
+- `POST /api/salas/{id}/archivos` y `POST /api/dm/{usuario_id}/archivos`
+  multipart con campo `archivo` (blob cifrado, máx. 50 MB, `413` si se
+  pasa; vacío → `400`) y campo `copias` (string JSON con el array de
+  copias; su plaintext lleva la clave del archivo, mime, nombre, etc.).
+  Mismas reglas de membresía/amistad y fan-out exacto que los mensajes.
+  Crea el mensaje tipo `"archivo"`, difunde personalizado y devuelve mi
+  `MensajeCifrado` (con `archivo_id`).
+- `GET /api/archivos/{id}` con Bearer obligatorio → el blob cifrado
+  como `application/octet-stream` con `Cache-Control: no-store`. Solo
+  si soy el autor o tengo copia del mensaje de ese archivo; si no,
+  `404`. No hay ninguna ruta pública de archivos.
+
+### Eventos cifrados
+
+- `GET /api/salas/{id}/eventos` → `[EventoCifrado]` solo con mi copia,
+  ordenados por `fecha_hora`. Solo miembros.
+- `POST /api/salas/{id}/eventos {fecha_hora, copias}` → mi
+  `EventoCifrado`; destinatarios = miembros exactos; difunde
+  `{tipo:"evento", evento}` personalizado.
+- `GET /api/dm/{usuario_id}/eventos` → `[EventoCifrado]` del DM, solo
+  mis copias. Exige amistad.
+- `POST /api/dm/{usuario_id}/eventos {fecha_hora, copias}` → mi
+  `EventoCifrado` (con `sala_id:null` y `dm_con`); destinatarios
+  exactamente `{yo, amigo}`; difunde igual.
+- `DELETE /api/eventos/{id}` → `{ok:true}`; solo quien lo creó (`403`
+  si no); borra también las copias.
+- `fecha_hora` en ISO 8601 (con zona, p. ej. `2026-12-31T20:00:00-06:00`;
+  sin zona se interpreta UTC). Es el único dato del evento que el
+  servidor entiende: lo usa para el recordatorio.
+
+## WebSocket
+
+`/ws?token=<token>`, solo usuarios aprobados (pendiente/rechazado/
+desactivado → `403` en el handshake; token inválido → `401`). Mensajes
+JSON. Los mensajes de chat no se envían por WS: van por REST cifrados y
+el servidor los difunde por aquí, cada quien con su copia.
+
+Entrantes (del cliente):
+
+- `{tipo:"entrar_sala", sala_id}` → difunde la presencia de la sala
+  (personalizada, ver abajo). Exige ser miembro.
+- `{tipo:"senal", para, sala_id?, datos}` → señalización WebRTC e
+  invitaciones de llamada; `datos` es libre
+  (`{clase:"invitacion"|"aceptar"|"rechazar"|"colgar"|"offer"|"answer"|"ice", ...}`).
+  Exige amistad aceptada entre ambos; si viene `sala_id`, además ambos
+  deben ser miembros de esa sala.
+
+Salientes (del servidor):
+
+- `{tipo:"mensaje", mensaje:MensajeCifrado}` con **mi** copia, al
+  enviarse un mensaje/archivo en una conversación mía (también como eco
+  de los míos).
+- `{tipo:"presencia", sala_id, usuarios:[{id,nombre}]}` con los
+  miembros conectados **que son mis amigos**, más yo. Cada receptor
+  recibe una lista distinta. Se difunde al entrar a la sala y cuando
+  alguien se desconecta.
+- `{tipo:"presencia_amigos", usuario_id, en_linea}` cuando un amigo
+  mío se conecta (primera conexión) o se desconecta (última). Solo lo
+  reciben sus amigos.
+- `{tipo:"senal", de, de_nombre, sala_id, datos}` (`sala_id` null si la
+  llamada es DM directo).
+- `{tipo:"evento", evento:EventoCifrado}` con mi copia al crearse un
+  evento en una conversación mía (grupo o DM; incluye `sala_id` y
+  `dm_con`).
+- `{tipo:"recordatorio", evento:EventoCifrado}` con mi copia cuando un
+  evento empieza en ≤15 minutos (revisión cada 60 s; si el servidor
+  estuvo apagado, avisa tarde dentro de los 15 min siguientes y después
+  lo marca en silencio).
+- `{tipo:"amistad", estado:"pendiente"|"aceptada", usuario}` cuando
+  alguien me pide amistad o acepta la mía (directa o automáticamente).
+- `{tipo:"error", error}` solo a quien originó el problema (p. ej.
+  destino de `senal` no conectado, o intentar mandar un mensaje de
+  texto por WS).
+
+## Migración desde el prototipo
+
+Al arrancar, `crear_esquema` detecta con `PRAGMA table_info` una BD del
+prototipo y la adapta:
+
+- `usuarios` gana `codigo_publico`, `estado`, `es_admin` y
+  `clave_publica` si faltan. A cada usuario existente se le genera un
+  `codigo_publico` único, quedan como `aprobado` y el primero (menor
+  id) queda admin.
+- Las tablas viejas `mensajes`/`eventos` guardaban texto plano: si se
+  detectan, **se eliminan con su historial en claro** y se crean las
+  nuevas cifradas (`mensajes` + `copias_mensaje`, `eventos` +
+  `copias_evento`, `archivos`, `invitaciones_registro`, `amistades`).
+  Es pre-despliegue: ese historial se pierde a propósito, porque no se
+  puede cifrar retroactivamente sin las claves de los clientes. Los
+  blobs viejos en `uploads/` quedan huérfanos y ya no se sirven (la
+  ruta pública desapareció); se pueden borrar a mano.
 
 ## Notas de diseño
 
@@ -60,8 +333,9 @@ WebSocket `/ws?token=<token>`, mensajes JSON:
 - Ojo en Render: el disco es efímero, así que el archivo SQLite y
   `uploads/` se pierden en cada despliegue/reinicio. Para datos que
   sobrevivan hace falta Postgres (Render lo ofrece) y almacenamiento
-  externo para los archivos.
-- Una sola conexión SQLite tras un `Mutex`: suficiente para el prototipo y
-  sin bloqueos durante `.await`.
-- Las sesiones no caducan y no hay endpoint de logout (prototipo).
-- CORS permisivo para desarrollo.
+  externo para los archivos. Y ojo con el E2EE: si la BD se pierde, los
+  ciphertext se pierden con ella; las claves privadas viven en los
+  dispositivos, así que sin respaldo del cliente no hay recuperación.
+- Una sola conexión SQLite tras un `Mutex`: suficiente para el prototipo
+  y sin bloqueos durante `.await`. Las comprobaciones de invitación/
+  fan-out y la inserción van bajo el mismo bloqueo o en transacción.
