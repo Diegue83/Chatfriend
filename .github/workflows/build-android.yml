@@ -14,11 +14,17 @@ jobs:
     name: Servidor (Linux x86_64)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          # El repo usa formato de objetos SHA-256 y checkout no puede
-          # descargar por SHA; por nombre de rama sí funciona.
-          ref: main
+      # El repo usa formato de objetos SHA-256: actions/checkout crea el
+      # repo local en SHA-1 y git falla con "mismatched algorithms".
+      # Se descarga a mano inicializando el repo local en SHA-256.
+      - name: Descargar código (repo SHA-256)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin main
+          git checkout FETCH_HEAD
 
       - name: Instalar Rust
         uses: dtolnay/rust-toolchain@stable
@@ -43,11 +49,17 @@ jobs:
     name: App Android (APK debug)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          # El repo usa formato de objetos SHA-256 y checkout no puede
-          # descargar por SHA; por nombre de rama sí funciona.
-          ref: main
+      # El repo usa formato de objetos SHA-256: actions/checkout crea el
+      # repo local en SHA-1 y git falla con "mismatched algorithms".
+      # Se descarga a mano inicializando el repo local en SHA-256.
+      - name: Descargar código (repo SHA-256)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin main
+          git checkout FETCH_HEAD
 
       - name: Instalar Rust con targets de Android
         uses: dtolnay/rust-toolchain@stable
