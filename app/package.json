@@ -1,0 +1,1 @@
+{"description":"Prototipo de mensajería: Tauri 2 + frontend vanilla (sin build step).","devDependencies":{"@tauri-apps/cli":"^2"},"name":"mensajeria","private":true,"scripts":{"android:build":"tauri android build","android:dev":"tauri android dev","android:init":"tauri android init","build":"tauri build","dev":"tauri dev","tauri":"tauri"},"version":"0.1.0"}
