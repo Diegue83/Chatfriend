@@ -2,10 +2,9 @@
 
 Frontend vanilla (`src/`: HTML/CSS/JS sin build step) + backend Rust mínimo
 (`src-tauri/`). Toda la lógica habla directo con el servidor (REST + WebSocket
-+ WebRTC). La app ya viene apuntando a
-`https://chatfriend-vkob.onrender.com` (`SERVIDOR_POR_DEFECTO` en
-`src/main.js`): el primer uso no exige escribir la URL, aunque el campo
-Servidor de la pantalla de login sigue editable por si cambia.
++ WebRTC). La app apunta fijo a
+`https://chatfriend-vkob.onrender.com` (constante `SERVIDOR` en
+`src/main.js`): no hay campo de URL en la interfaz.
 
 Chat privado con **acceso limitado** y **cifrado de extremo a extremo (E2EE)**:
 cada persona tiene sus propios chats — conversaciones privadas 1 a 1 entre
