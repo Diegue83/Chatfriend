@@ -98,6 +98,78 @@ jobs:
             cargo tauri android init --ci
           fi
 
+      # Permisos Android en el manifest generado por Tauri. La lista
+      # canónica con la explicación de cada permiso está en
+      # app/android-fuente/AndroidManifest-permisos.xml; mantén ambas
+      # sincronizadas. El parche es idempotente: solo inserta los
+      # uses-permission que falten, así que sirve igual si gen/android
+      # se regenera en CI o ya viene commiteado con permisos. Si el
+      # manifest no existe o su estructura no es la esperada, el paso
+      # FALLA con mensaje claro en vez de compilar un APK sin permisos.
+      - name: Agregar permisos Android al manifest
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, re, sys
+
+          PERMISOS = [
+              "INTERNET",
+              "RECORD_AUDIO",
+              "CAMERA",
+              "ACCESS_FINE_LOCATION",
+              "ACCESS_COARSE_LOCATION",
+              "POST_NOTIFICATIONS",
+              "FOREGROUND_SERVICE",
+              "FOREGROUND_SERVICE_MICROPHONE",
+              "WAKE_LOCK",
+              "MODIFY_AUDIO_SETTINGS",
+              "READ_MEDIA_IMAGES",
+              "READ_MEDIA_VIDEO",
+              "READ_MEDIA_AUDIO",
+          ]
+
+          ruta = pathlib.Path(
+              "app/src-tauri/gen/android/app/src/main/AndroidManifest.xml"
+          )
+          if not ruta.exists():
+              sys.exit(f"ERROR: no existe {ruta}; ¿corrió 'cargo tauri android init'?")
+          texto = ruta.read_text()
+
+          if "</manifest>" not in texto:
+              sys.exit(f"ERROR: {ruta} no contiene '</manifest>'; "
+                       "la plantilla de Tauri cambió, revisa el parche de permisos.")
+          if "<application" not in texto:
+              sys.exit(f"ERROR: {ruta} no contiene '<application'; "
+                       "la plantilla de Tauri cambió, revisa el parche de permisos.")
+
+          faltantes = [
+              p for p in PERMISOS
+              if not re.search(
+                  r"android:name\s*=\s*[\"']android\.permission\." + p + r"[\"']",
+                  texto,
+              )
+          ]
+          if not faltantes:
+              print("Todos los permisos ya estaban en el manifest; no se toca nada.")
+              sys.exit(0)
+
+          bloque = "".join(
+              f'    <uses-permission android:name="android.permission.{p}" />\n'
+              for p in faltantes
+          )
+          # Los uses-permission van como hijos de <manifest>, antes de
+          # <application>. Se insertan justo antes de esa etiqueta.
+          indice = texto.index("<application")
+          inicio_linea = texto.rfind("\n", 0, indice) + 1
+          texto = texto[:inicio_linea] + bloque + texto[inicio_linea:]
+
+          # Verificación final antes de escribir.
+          for p in PERMISOS:
+              if f'android.permission.{p}"' not in texto:
+                  sys.exit(f"ERROR: el parche de permisos no se aplicó (falta: {p}).")
+          ruta.write_text(texto)
+          print(f"Permisos agregados a {ruta}: {', '.join(faltantes)}")
+          PYEOF
+
       # Firma del APK release.
       #
       # Si existen los secrets KEYSTORE_BASE64, KEYSTORE_PASSWORD,
