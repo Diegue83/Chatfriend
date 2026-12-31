@@ -751,6 +751,31 @@ pub fn promover_admin_por_nombre(db: &Connection, nombre: &str) -> DbResult<bool
     Ok(cambios > 0)
 }
 
+/// Crea o actualiza el admin definido por entorno (`ADMIN_USUARIO` +
+/// `ADMIN_CLAVE`): si el nombre ya existe, le pone el hash dado y lo
+/// deja admin+aprobado; si no, lo crea así con un código CF nuevo.
+/// Idempotente: se llama en cada arranque, así la cuenta sobrevive al
+/// disco efímero de Render sin tener que registrarla a mano.
+/// Devuelve `true` si lo creó, `false` si ya existía.
+pub fn asegurar_admin_env(
+    db: &Connection,
+    nombre: &str,
+    clave_hash: &str,
+) -> DbResult<bool> {
+    let cambios = db.execute(
+        "UPDATE usuarios
+            SET clave_hash = ?1, es_admin = 1, estado = 'aprobado'
+          WHERE LOWER(nombre) = LOWER(?2)",
+        params![clave_hash, nombre],
+    )?;
+    if cambios > 0 {
+        return Ok(false);
+    }
+    let codigo_publico = generar_codigo_publico_unico(db)?;
+    crear_usuario(db, nombre, clave_hash, &codigo_publico, "aprobado", true)?;
+    Ok(true)
+}
+
 pub fn crear_sesion(db: &Connection, usuario_id: i64, token: &str) -> DbResult<()> {
     db.execute(
         "INSERT INTO sesiones (token, usuario_id, creado_en) VALUES (?1, ?2, ?3)",
@@ -1670,6 +1695,19 @@ pub fn conversaciones_de_usuario(
                                   ELSE am.solicitante_id END
                 WHERE am.estado = 'aceptada'
                   AND (am.solicitante_id = ?1 OR am.destinatario_id = ?1)
+               UNION ALL
+               SELECT 'dm' AS tipo, u.id AS id, u.nombre AS nombre,
+                      NULL AS codigo, (u.foto_perfil IS NOT NULL) AS tiene_foto,
+                      (SELECT MAX(m.creado_en)
+                         FROM mensajes m
+                         JOIN copias_mensaje c
+                           ON c.mensaje_id = m.id AND c.destinatario_id = ?1
+                        WHERE m.sala_id IS NULL
+                          AND m.autor_id = ?1 AND m.dm_para = ?1
+                          AND (m.expira_en IS NULL OR m.expira_en > ?2)
+                      ) AS ultimo_mensaje_en
+                 FROM usuarios u
+                WHERE u.id = ?1
                UNION ALL
                SELECT 'grupo' AS tipo, s.id AS id, s.nombre AS nombre,
                       s.codigo AS codigo, 0 AS tiene_foto,

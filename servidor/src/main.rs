@@ -42,6 +42,16 @@
 //! - `ADMIN_USUARIO`  opcional: nombre que entra como admin+aprobado al
 //!                    registrarse, y que se promueve a admin+aprobado al
 //!                    arrancar si ya existe en la BD.
+//! - `ADMIN_CLAVE`    opcional, junto a `ADMIN_USUARIO`: contraseña de
+//!                    ese admin. En cada arranque la cuenta se crea si
+//!                    no existe o se actualiza (clave incluida) si ya
+//!                    existe: así el admin persiste aunque el disco de
+//!                    Render se borre, sin registrarlo a mano. La clave
+//!                    nunca va en el repo, solo en el entorno.
+//! - `ICE_SERVERS_JSON` opcional: array JSON de `iceServers` WebRTC
+//!                    que devuelve `GET /api/ice` (STUN/TURN propios).
+//!                    Sin ponerla: STUN de Google + TURN público de
+//!                    OpenRelay (solo para pruebas).
 //!
 //! Nota de despliegue: en Render el disco es efímero, así que SQLite y
 //! `uploads/` se pierden en cada despliegue/reinicio. La capa de datos
@@ -628,6 +638,10 @@ fn exigir_miembro(db: &Connection, sala_id: i64, usuario_id: i64) -> ApiResult<(
 /// Comprueba que dos usuarios son amigos aceptados (requisito para DM,
 /// llamadas y presencia). Sin amistad no hay contacto directo.
 fn exigir_amistad(db: &Connection, usuario_id: i64, otro_id: i64) -> ApiResult<()> {
+    // DM consigo mismo: no hace falta amistad con uno mismo.
+    if usuario_id == otro_id {
+        return Ok(());
+    }
     if !db::son_amigos(db, usuario_id, otro_id)? {
         return Err(ApiError::forbidden(
             "solo puedes hacer esto con amigos aceptados",
@@ -802,7 +816,7 @@ async fn version_app() -> Json<Value> {
     let version = std::env::var("VERSION_APP")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "0.2.0".to_string());
+        .unwrap_or_else(|| "0.3.0".to_string());
     let url_descarga = std::env::var("URL_APK").unwrap_or_default();
     let notas = std::env::var("NOTAS_VERSION").unwrap_or_default();
     Json(json!({
@@ -810,6 +824,36 @@ async fn version_app() -> Json<Value> {
         "url_descarga": url_descarga,
         "notas": notas,
     }))
+}
+
+/// Servidores ICE para las llamadas WebRTC (`GET /api/ice`, solo
+/// aprobados: las credenciales TURN no se regalan a cualquiera).
+/// Se controla con `ICE_SERVERS_JSON` (array JSON tal cual lo espera
+/// `RTCPeerConnection`). Sin la variable: STUN de Google + TURN
+/// público de OpenRelay (openrelay.metered.ca, credenciales públicas
+/// conocidas) para atravesar NAT simétrico/CGNAT en pruebas. Para uso
+/// serio conviene TURN propio (coturn) y ponerlo en la variable:
+/// OpenRelay es compartido, sin garantías y puede dejar de funcionar.
+async fn servidores_ice(AuthUser(_usuario): AuthUser) -> Json<Value> {
+    let por_defecto = json!([
+        { "urls": "stun:stun.l.google.com:19302" },
+        { "urls": "stun:stun1.l.google.com:19302" },
+        {
+            "urls": [
+                "turn:openrelay.metered.ca:80",
+                "turn:openrelay.metered.ca:443",
+                "turn:openrelay.metered.ca:443?transport=tcp"
+            ],
+            "username": "openrelayproject",
+            "credential": "openrelayproject"
+        }
+    ]);
+    let ice_servers = std::env::var("ICE_SERVERS_JSON")
+        .ok()
+        .and_then(|texto| serde_json::from_str::<Value>(&texto).ok())
+        .filter(|valor| valor.is_array() && !valor.as_array().unwrap().is_empty())
+        .unwrap_or(por_defecto);
+    Json(json!({ "iceServers": ice_servers }))
 }
 
 /// Registro con acceso limitado:
@@ -1520,9 +1564,6 @@ async fn enviar_mensaje_dm(
     Path(otro_id): Path<i64>,
     Json(entrada): Json<EnviarCopias>,
 ) -> ApiResult<Json<MensajeCifrado>> {
-    if otro_id == usuario.id {
-        return Err(ApiError::bad_request("no puedes enviarte mensajes a ti mismo"));
-    }
     let expira_en = resolver_expiracion(
         entrada.expira_en.as_deref(),
         entrada.duracion_segundos,
@@ -1531,9 +1572,15 @@ async fn enviar_mensaje_dm(
         let db = state.db();
         obtener_otro_usuario(&db, otro_id, true)?;
         exigir_amistad(&db, usuario.id, otro_id)?;
+        // Consigo mismo: una sola copia (la propia).
+        let esperados: Vec<i64> = if otro_id == usuario.id {
+            vec![usuario.id]
+        } else {
+            vec![usuario.id, otro_id]
+        };
         validar_copias(
             &entrada.copias,
-            &[usuario.id, otro_id],
+            &esperados,
             "las copias deben ser exactamente para ti y para tu amigo",
         )?;
         db::insertar_mensaje_cifrado(
@@ -1664,7 +1711,12 @@ fn destinatarios_para_archivo(
         DestinoArchivo::Dm(otro_id) => {
             obtener_otro_usuario(db, otro_id, true)?;
             exigir_amistad(db, usuario_id, otro_id)?;
-            Ok(vec![usuario_id, otro_id])
+            // Consigo mismo: una sola copia (la propia).
+            if otro_id == usuario_id {
+                Ok(vec![usuario_id])
+            } else {
+                Ok(vec![usuario_id, otro_id])
+            }
         }
     }
 }
@@ -1720,13 +1772,6 @@ async fn procesar_subida_archivo(
     mut multipart: Multipart,
     nombre_disco: &str,
 ) -> ApiResult<MensajeCifrado> {
-    if let DestinoArchivo::Dm(otro_id) = destino {
-        if otro_id == usuario.id {
-            return Err(ApiError::bad_request(
-                "no puedes enviarte archivos a ti mismo",
-            ));
-        }
-    }
     // Autorización antes de aceptar un solo byte.
     {
         let db = state.db();
@@ -2032,11 +2077,6 @@ async fn crear_evento_dm(
     Path(otro_id): Path<i64>,
     Json(entrada): Json<CrearEvento>,
 ) -> ApiResult<Json<EventoCifrado>> {
-    if otro_id == usuario.id {
-        return Err(ApiError::bad_request(
-            "no puedes crear eventos contigo mismo",
-        ));
-    }
     if parsear_fecha(&entrada.fecha_hora).is_none() {
         return Err(ApiError::bad_request(
             "fecha_hora debe ser ISO 8601, p. ej. 2026-12-31T20:00:00-06:00",
@@ -2046,9 +2086,14 @@ async fn crear_evento_dm(
         let db = state.db();
         obtener_otro_usuario(&db, otro_id, true)?;
         exigir_amistad(&db, usuario.id, otro_id)?;
+        let esperados: Vec<i64> = if otro_id == usuario.id {
+            vec![usuario.id]
+        } else {
+            vec![usuario.id, otro_id]
+        };
         validar_copias(
             &entrada.copias,
-            &[usuario.id, otro_id],
+            &esperados,
             "las copias deben ser exactamente para ti y para tu amigo",
         )?;
         db::insertar_evento_cifrado(
@@ -2497,14 +2542,36 @@ async fn main() {
     let conexion = Connection::open(&ruta_db)
         .unwrap_or_else(|e| panic!("no se pudo abrir la base de datos {ruta_db}: {e}"));
     db::crear_esquema(&conexion).expect("no se pudo crear el esquema de la base de datos");
-    if let Some(admin) = &admin_usuario {
-        match db::promover_admin_por_nombre(&conexion, admin) {
+    // Admin persistente por entorno: con ADMIN_USUARIO + ADMIN_CLAVE la
+    // cuenta se crea o se actualiza (clave incluida) en cada arranque,
+    // así sobrevive al disco efímero de Render sin registrarla a mano.
+    // La clave solo vive en el entorno; aquí se hashea con argon2 y no
+    // se imprime nunca.
+    let admin_clave = std::env::var("ADMIN_CLAVE")
+        .ok()
+        .filter(|valor| !valor.is_empty());
+    match (&admin_usuario, &admin_clave) {
+        (Some(admin), Some(clave)) => {
+            let sal = SaltString::generate(&mut OsRng);
+            match Argon2::default().hash_password(clave.as_bytes(), &sal) {
+                Ok(hash) => match db::asegurar_admin_env(&conexion, admin, &hash.to_string()) {
+                    Ok(true) => println!("ADMIN_USUARIO: {admin} creado como admin aprobado"),
+                    Ok(false) => {
+                        println!("ADMIN_USUARIO: {admin} actualizado como admin aprobado")
+                    }
+                    Err(e) => eprintln!("ADMIN_USUARIO: error asegurando a {admin}: {e}"),
+                },
+                Err(e) => eprintln!("ADMIN_USUARIO: error al hashear la clave: {e}"),
+            }
+        }
+        (Some(admin), None) => match db::promover_admin_por_nombre(&conexion, admin) {
             Ok(true) => println!("ADMIN_USUARIO: {admin} promovido a admin aprobado"),
             Ok(false) => {
                 println!("ADMIN_USUARIO: {admin} aún no existe; será admin al registrarse")
             }
             Err(e) => eprintln!("ADMIN_USUARIO: error promoviendo a {admin}: {e}"),
-        }
+        },
+        _ => {}
     }
 
     let state = AppState {
@@ -2530,6 +2597,7 @@ async fn main() {
     let app = Router::new()
         .route("/api/salud", get(salud))
         .route("/api/version", get(version_app))
+        .route("/api/ice", get(servidores_ice))
         .route("/api/registro", post(registro))
         .route("/api/login", post(login))
         .route("/api/yo", get(yo))
