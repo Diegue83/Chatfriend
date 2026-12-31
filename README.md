@@ -101,9 +101,10 @@ cargo run --release
 
 Queda escuchando en `http://0.0.0.0:8080`. Variables de entorno
 opcionales: `PORT`, `DATABASE_PATH` (default `mensajeria.db`),
-`UPLOADS_DIR` (default `uploads/`) y `ADMIN_USUARIO` (nombre que
-entra como administrador aprobado al registrarse; si no se define,
-el primer usuario registrado es el administrador).
+`UPLOADS_DIR` (default `uploads/`), `ADMIN_USUARIO` + `ADMIN_CLAVE`
+(el admin se siembra desde el entorno; nadie se registra como admin
+desde la app. Solo sin variables y con la BD vacía el primer
+registro queda admin, como bootstrap).
 
 Para probarlo con amigos fuera de tu red necesitas que el servidor
 sea alcanzable: un VPS, o tu máquina con el puerto abierto /
@@ -235,8 +236,8 @@ generado y declara el servicio y permisos en el
 ## Cómo se usa
 
 1. Arranca el servidor y comparte su URL solo con quien tú quieras.
-2. **Regístrate tú primero**: el primer usuario (o el de
-   `ADMIN_USUARIO`) es el administrador. Desde la pestaña Admin
+2. **El admin viene del entorno** (`ADMIN_USUARIO` + `ADMIN_CLAVE`
+   en Render): entra con esa cuenta. Desde la pestaña Admin
    generas códigos de invitación de un solo uso para tus amigos, o
    apruebas a quien se registre sin código (queda «pendiente» hasta
    que lo apruebes). También puedes desactivar a alguien.
@@ -334,8 +335,21 @@ misma llave fija. Para publicar una versión nueva:
 3. Sube el APK a un lugar descargable con enlace directo: un GitHub
    Release público, o cualquier hosting de archivos. El repo es
    privado, así que el enlace debe ser accesible sin iniciar sesión.
-4. En Render, actualiza las variables `VERSION_APP` (ej. `0.4.0`),
+4. En Render, actualiza las variables `VERSION_APP` (ej. `0.5.0`),
    `URL_APK` (enlace directo al APK) y `NOTAS_VERSION` (qué cambió,
    en una línea). Al guardar, Render redespliega el servidor.
 5. Tus amigos verán el aviso al abrir la app. Sin `URL_APK` o con la
    misma versión, la app no ofrece nada.
+
+
+## Novedades v0.5.0
+
+Admin solo desde entorno, diagnóstico de llamada con ICE restart,
+huella discreta (solo avisa si la clave de un contacto cambia),
+efímeros también en multimedia desde la previsualización, botón
+atrás del SO por capas, perfil tocando la cabecera del chat,
+compositor redistribuido (enviar al escribir, micrófono en vacío),
+envío de archivo con previsualización/ajuste/texto/efímero, sección
+Info con multimedia compartida, descarga solo con permiso de todos,
+fondos de chat y colores/transparencia/difuminado de burbujas, y
+panel de stickers cerrable sin seleccionar.
