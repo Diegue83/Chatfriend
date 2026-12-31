@@ -58,7 +58,7 @@ const SERVIDOR = "https://chatfriend-vkob.onrender.com";
 // Versión de esta compilación. Debe coincidir con "version" en
 // app/src-tauri/tauri.conf.json: súbela en cada release o la
 // actualización automática no detectará la versión nueva.
-const VERSION_APP = "0.3.0";
+const VERSION_APP = "0.4.0";
 
 
 const LS = {
@@ -272,10 +272,14 @@ function guardarColaEnvio() {
   guardarCache("cola", estado.colaEnvio);
 }
 function encolarTexto(texto) {
+  return encolarPlano({ texto });
+}
+function encolarPlano(plano) {
   const item = {
     id: "local-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
     conv: fotoConversacion(estado.conversacion),
-    texto,
+    texto: plano.texto || "",
+    plano,
     efimeroSegundos: estado.efimeroSegundos || 0,
     creado_en: new Date().toISOString(),
   };
@@ -287,9 +291,14 @@ function encolarTexto(texto) {
 function pintarMensajePendiente(item) {
   if (!mismaConversacion(estado.conversacion, item.conv)) return;
   if (document.querySelector('[data-cola-id="' + item.id + '"]')) return;
-  const burbuja = el("div", "mensaje propio pendiente");
+  const burbuja = el("div", "mensaje propio pendiente" +
+    (item.plano && item.plano.tipo === "sticker" ? " burbuja-sticker" : ""));
   burbuja.dataset.colaId = item.id;
-  burbuja.appendChild(el("div", "texto", item.texto));
+  if (item.plano && item.plano.tipo === "sticker") {
+    burbuja.appendChild(el("div", "sticker-emoji", item.plano.emoji || "🙂"));
+  } else {
+    burbuja.appendChild(el("div", "texto", item.texto));
+  }
   const pie = el("div", "hora");
   const reloj = el("span", "reloj");
   reloj.appendChild(icono("timer", "chico"));
@@ -310,7 +319,7 @@ async function procesarColaEnvio() {
     while (estado.colaEnvio.length) {
       const item = estado.colaEnvio[0];
       try {
-        await enviarPlanoCifrado({ texto: item.texto },
+        await enviarPlanoCifrado(item.plano || { texto: item.texto },
           { conv: item.conv, efimeroSegundos: item.efimeroSegundos });
       } catch (e) {
         if (e.esRed) {
@@ -1729,6 +1738,7 @@ function manejarEventoWS(datos) {
       const abierta = mensajeEsDeConversacionAbierta(mensaje);
       if (abierta) {
         pintarMensaje(mensaje, true);
+        if (!document.hidden) marcarLeidosConversacion();
       } else {
         cargarConversaciones();
       }
@@ -1739,6 +1749,10 @@ function manejarEventoWS(datos) {
           (!abierta || document.hidden)) {
         avisarMensajeNuevo(mensaje);
       }
+      break;
+    }
+    case "estado_mensaje": {
+      actualizarEstadoMensaje(datos);
       break;
     }
     case "mensaje_expirado": {
@@ -1789,7 +1803,9 @@ async function avisarMensajeNuevo(mensaje) {
   try {
     const plano = await descifrarMensaje(mensaje);
     if (plano) {
-      cuerpo = plano.texto ? String(plano.texto).slice(0, 120)
+      cuerpo = plano.tipo === "sticker" ? "Sticker " + (plano.emoji || "")
+        : plano.esSticker ? "Sticker"
+        : plano.texto ? String(plano.texto).slice(0, 120)
         : plano.tipo === "ubicacion" ? "Ubicación"
         : plano.esNotaVoz ? "Nota de voz"
         : (plano.mime || "").startsWith("image/") ? "Foto"
@@ -2011,6 +2027,7 @@ async function cargarMensajes() {
     if (estado.conversacion !== conv) return;
     bajarChat(false);
     pintarPendientesDeConversacion();
+    marcarLeidosConversacion();
   } catch (e) {
     if (e.status !== 401 && !e.esRed) toast(e.message);
     // Sin red: quedan la caché y los pendientes; el banner lo indica.
@@ -2108,6 +2125,10 @@ function pintarMensaje(mensaje, enVivo) {
         dm_con: mensaje.dm_con, tipo: mensaje.tipo,
         archivo_id: mensaje.archivo_id, creado_en: mensaje.creado_en,
         expira_en: mensaje.expira_en, plano_cache: plano,
+        estado: mensaje.estado || null,
+        entregados: mensaje.entregados || 0,
+        leidos: mensaje.leidos || 0,
+        destinatarios: mensaje.destinatarios || 0,
       });
       guardarCache("mensajes", previos.slice(-100), clave);
     }
@@ -2116,9 +2137,13 @@ function pintarMensaje(mensaje, enVivo) {
     if (!plano) {
       burbuja.appendChild(el("div", "texto no-descifrado",
         "No se pudo abrir este mensaje"));
+    } else if (plano.tipo === "sticker") {
+      burbuja.classList.add("burbuja-sticker");
+      burbuja.appendChild(el("div", "sticker-emoji", plano.emoji || "🙂"));
     } else if (plano.tipo === "ubicacion") {
       burbuja.appendChild(tarjetaUbicacion(plano));
     } else if (mensaje.tipo === "archivo" || plano.tipo === "archivo") {
+      if (plano.esSticker) burbuja.classList.add("burbuja-sticker");
       burbuja.appendChild(tarjetaArchivo(mensaje, plano));
     } else {
       burbuja.appendChild(el("div", "texto", plano.texto || ""));
@@ -2133,6 +2158,7 @@ function pintarMensaje(mensaje, enVivo) {
       if (ms < 2147483647) setTimeout(() => burbuja.remove(), Math.max(ms, 0));
     }
     pie.appendChild(el("span", null, formatearHora(mensaje.creado_en)));
+    if (propio) pie.appendChild(marcaEstadoMensaje(mensaje));
     burbuja.appendChild(pie);
     contenedor.appendChild(burbuja);
 
@@ -2144,6 +2170,162 @@ function pintarMensaje(mensaje, enVivo) {
 function bajarChat(suave) {
   const contenedor = $("mensajes");
   contenedor.scrollTo({ top: contenedor.scrollHeight, behavior: suave ? "smooth" : "auto" });
+}
+
+
+// ─────────────── Estados del mensaje ───────────────
+// Reloj en la cola offline; ✓ enviado al servidor; ✓✓ entregado;
+// ✓✓ de color leído. En grupo, ✓✓ exige a todos y se muestra el
+// avance de lectura (2/3) mientras falte alguien.
+function textoMarcaEstado(m) {
+  const estado = m.estado || "enviado";
+  if (estado === "enviado") return "✓";
+  if ((m.destinatarios || 0) > 1 && estado !== "leido") {
+    return "✓✓ " + (m.leidos || 0) + "/" + m.destinatarios;
+  }
+  return "✓✓";
+}
+function marcaEstadoMensaje(mensaje) {
+  const marca = el("span", "estado-mensaje estado-" + (mensaje.estado || "enviado"),
+    textoMarcaEstado(mensaje));
+  marca.title = mensaje.estado === "leido" ? "Leído"
+    : mensaje.estado === "entregado" ? "Entregado" : "Enviado";
+  return marca;
+}
+function actualizarEstadoMensaje(datos) {
+  const nodo = document.querySelector(
+    '[data-mensaje-id="' + datos.mensaje_id + '"] .estado-mensaje');
+  if (!nodo) return;
+  nodo.className = "estado-mensaje estado-" + datos.estado;
+  nodo.textContent = textoMarcaEstado(datos);
+  nodo.title = datos.estado === "leido" ? "Leído"
+    : datos.estado === "entregado" ? "Entregado" : "Enviado";
+}
+let temporizadorLeidos = null;
+function marcarLeidosConversacion() {
+  if (!estado.conversacion || !estado.enLinea) return;
+  clearTimeout(temporizadorLeidos);
+  temporizadorLeidos = setTimeout(() => {
+    if (!estado.conversacion) return;
+    api(rutaConversacion("leidos"), { method: "POST", body: {} })
+      .catch(() => { /* sin red: se marca en la próxima apertura */ });
+  }, 400);
+}
+
+// ─────────────── Stickers ───────────────
+// Integrados: emojis grandes sin imágenes externas; viajan cifrados
+// como plaintext {tipo:"sticker", emoji} (con efímeros y cola offline).
+// Propios: foto recortada en cuadrado, guardada SOLO en este
+// dispositivo (colección local); al enviar viaja como archivo cifrado
+// con esSticker en el plaintext, igual que una foto. Los de imagen no
+// se encolan offline (como el resto de archivos).
+const STICKERS_EMOJI = ["😀","😂","🥰","😍","😎","🤔","😴","😭",
+  "😡","🥳","😱","🤯","👍","👎","👏","🙏",
+  "❤️","🔥","🎉","⭐","🌙","☀️","🍕","☕",
+  "🐶","🐱","🦊","🐼","🎮","⚽","🚀","💩"];
+function stickersPropios() {
+  return leerCache("stickers") || [];
+}
+function guardarStickersPropios(lista) {
+  guardarCache("stickers", lista.slice(0, 24));
+}
+function pintarPanelStickers() {
+  const rejilla = $("rejilla-stickers");
+  rejilla.replaceChildren();
+  for (const s of stickersPropios()) {
+    const caja = el("div", "sticker-propio");
+    const img = document.createElement("img");
+    img.src = s.dataUrl;
+    img.alt = "Mi sticker";
+    img.draggable = false;
+    img.addEventListener("click", () => enviarStickerPropio(s));
+    const quitar = el("button", "sticker-quitar", "×");
+    quitar.type = "button";
+    quitar.title = "Quitar de mi colección";
+    quitar.addEventListener("click", (e) => {
+      e.stopPropagation();
+      guardarStickersPropios(stickersPropios().filter((x) => x.id !== s.id));
+      pintarPanelStickers();
+    });
+    caja.appendChild(img);
+    caja.appendChild(quitar);
+    rejilla.appendChild(caja);
+  }
+  for (const emoji of STICKERS_EMOJI) {
+    const b = el("button", "sticker-opcion", emoji);
+    b.type = "button";
+    b.setAttribute("aria-label", "Enviar sticker " + emoji);
+    b.addEventListener("click", () => enviarStickerEmoji(emoji));
+    rejilla.appendChild(b);
+  }
+}
+async function enviarStickerEmoji(emoji) {
+  $("panel-stickers").hidden = true;
+  if (!estado.conversacion) return;
+  const plano = { tipo: "sticker", emoji };
+  if (!estado.enLinea || navigator.onLine === false) {
+    encolarPlano(plano);
+    return;
+  }
+  try {
+    await enviarPlanoCifrado(plano);
+  } catch (e) {
+    if (e.esRed) encolarPlano(plano);
+    else toast(e.message);
+  }
+}
+async function enviarStickerPropio(sticker) {
+  $("panel-stickers").hidden = true;
+  if (!estado.conversacion) return;
+  if (!estado.enLinea || navigator.onLine === false) {
+    toast("Sin conexión: los stickers de foto no se pueden encolar.");
+    return;
+  }
+  try {
+    const blob = await (await fetch(sticker.dataUrl)).blob();
+    await subirBlobCifrado(blob, "sticker.webp", "image/webp",
+      { esSticker: true });
+  } catch (e) {
+    toast("No se pudo enviar el sticker: " + e.message);
+  }
+}
+async function crearStickerDesdeFoto(evento) {
+  const input = evento.target;
+  const archivo = input.files && input.files[0];
+  input.value = "";
+  if (!archivo) return;
+  if (!/^image\//.test(archivo.type)) {
+    toast("Elige una imagen para el sticker.");
+    return;
+  }
+  try {
+    const url = URL.createObjectURL(archivo);
+    const img = await new Promise((resolver, rechazar) => {
+      const i = new Image();
+      i.onload = () => resolver(i);
+      i.onerror = rechazar;
+      i.src = url;
+    });
+    // Recorte cuadrado centrado, 256px, WebP ligero.
+    const lado = Math.min(img.naturalWidth, img.naturalHeight);
+    const lienzo = document.createElement("canvas");
+    lienzo.width = 256; lienzo.height = 256;
+    lienzo.getContext("2d").drawImage(img,
+      (img.naturalWidth - lado) / 2, (img.naturalHeight - lado) / 2,
+      lado, lado, 0, 0, 256, 256);
+    URL.revokeObjectURL(url);
+    const dataUrl = lienzo.toDataURL("image/webp", 0.85);
+    const lista = stickersPropios();
+    lista.unshift({
+      id: "st-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
+      dataUrl,
+    });
+    guardarStickersPropios(lista);
+    pintarPanelStickers();
+    toast("Sticker guardado en tu colección.");
+  } catch {
+    toast("No se pudo crear el sticker.");
+  }
 }
 
 async function enviarTexto(evento) {
@@ -2238,6 +2420,29 @@ async function urlArchivoEnMemoria(mensaje, plano) {
 
 function tarjetaArchivo(mensaje, plano) {
   const mime = plano.mime || "";
+  if (plano.esSticker) {
+    const caja = el("div", "sticker-imagen");
+    const espera = el("span", "spinner");
+    caja.appendChild(espera);
+    const cargar = async () => {
+      try {
+        const url = await urlArchivoEnMemoria(mensaje, plano);
+        if (!caja.isConnected) return;
+        const img = document.createElement("img");
+        img.alt = "Sticker";
+        img.draggable = false;
+        img.src = url;
+        img.addEventListener("contextmenu", (e) => e.preventDefault());
+        caja.replaceChildren(img);
+      } catch {
+        caja.replaceChildren(el("span", "mini", "No se pudo descargar."));
+      }
+    };
+    caja._cargarPreview = cargar;
+    if (observadorPreviews) observadorPreviews.observe(caja);
+    else cargar();
+    return caja;
+  }
   const esVideo = mime.startsWith("video/");
   const esFoto = mime.startsWith("image/");
   const esAudio = mime.startsWith("audio/") || plano.esNotaVoz;
@@ -3213,6 +3418,14 @@ function iniciar() {
         : "Mensajes normales: ya no se borran solos.");
     }));
   $("banner-evento").addEventListener("click", () => cambiarPanel("agenda"));
+  $("btn-stickers").addEventListener("click", () => {
+    const panel = $("panel-stickers");
+    panel.hidden = !panel.hidden;
+    if (!panel.hidden) pintarPanelStickers();
+  });
+  $("btn-crear-sticker").addEventListener("click", () =>
+    $("input-sticker").click());
+  $("input-sticker").addEventListener("change", crearStickerDesdeFoto);
   $("btn-voz").addEventListener("click", iniciarGrabacion);
   $("btn-enviar-voz").addEventListener("click", () => terminarGrabacion(false));
   $("btn-cancelar-voz").addEventListener("click", () => terminarGrabacion(true));

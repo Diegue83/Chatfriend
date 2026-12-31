@@ -285,6 +285,14 @@
         <button id="btn-cancelar-voz" class="btn fantasma pequeno" type="button">Cancelar</button>
         <button id="btn-enviar-voz" class="btn primario pequeno" type="button">Enviar nota de voz</button>
       </div>
+      <div id="panel-stickers" class="panel-stickers" hidden>
+        <div class="fila panel-stickers-cabecera">
+          <span class="mini">Stickers</span>
+          <button id="btn-crear-sticker" class="btn fantasma pequeno" type="button">+ Crear de una foto</button>
+        </div>
+        <div id="rejilla-stickers" class="rejilla-stickers"></div>
+        <input id="input-sticker" type="file" accept="image/*" hidden />
+      </div>
       <form id="form-mensaje" class="composer">
         <div class="envoltura-anexar">
           <button id="btn-anexar" class="btn icono adjuntar" type="button"
@@ -304,6 +312,8 @@
         <input id="input-documento" type="file" hidden />
         <input id="input-texto" type="text" placeholder="Escribe un mensaje…"
                autocomplete="off" maxlength="2000" />
+        <button id="btn-stickers" class="btn icono" type="button" aria-label="Stickers"
+                title="Stickers"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M11.83 2C6.4 2 2 6.4 2 11.83c0 2.2.72 4.22 1.94 5.86L2 22l4.31-1.94C7.61 21.28 9.63 22 11.83 22 17.26 22 21.66 17.6 21.66 12.17 21.66 6.74 17.26 2 11.83 2zm3.34 11.32c-.63 0-1.14-.51-1.14-1.14s.51-1.14 1.14-1.14 1.14.51 1.14 1.14-.51 1.14-1.14 1.14zm-6.68 0c-.63 0-1.14-.51-1.14-1.14s.51-1.14 1.14-1.14 1.14.51 1.14 1.14-.51 1.14-1.14 1.14zm3.34 4.56c-1.77 0-3.31-1.02-4.05-2.51-.16-.32-.03-.71.29-.87.32-.16.71-.03.87.29.52 1.05 1.6 1.77 2.89 1.77s2.37-.72 2.89-1.77c.16-.32.55-.45.87-.29.32.16.45.55.29.87-.74 1.49-2.28 2.51-4.05 2.51z"/></svg></button>
         <button id="btn-voz" class="btn icono" type="button" aria-label="Grabar nota de voz"
                 title="Grabar nota de voz"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.91-3c-.49 0-.9.36-.98.85C16.52 14.2 14.47 16 12 16s-4.52-1.8-4.93-4.15c-.08-.49-.49-.85-.98-.85-.61 0-1.09.54-1 1.14.49 3 2.89 5.35 5.91 5.78V20c0 .55.45 1 1 1s1-.45 1-1v-2.08c3.02-.43 5.42-2.78 5.91-5.78.1-.6-.39-1.14-1-1.14z"/></svg></button>
         <button id="btn-enviar" class="btn primario icono" type="submit" aria-label="Enviar"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>
