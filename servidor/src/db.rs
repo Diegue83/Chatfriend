@@ -506,6 +506,14 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
             PRIMARY KEY (mensaje_id, destinatario_id)
         );
 
+        CREATE TABLE IF NOT EXISTS permisos_descarga (
+            usuario_id       INTEGER NOT NULL REFERENCES usuarios(id),
+            conversacion     TEXT NOT NULL,
+            permitir         INTEGER NOT NULL DEFAULT 0,
+            actualizado_en   TEXT NOT NULL,
+            PRIMARY KEY (usuario_id, conversacion)
+        );
+
         CREATE TABLE IF NOT EXISTS eventos (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
             sala_id    INTEGER REFERENCES salas(id),
@@ -1937,4 +1945,56 @@ pub fn conversaciones_de_usuario(
         })
     })?;
     filas.collect()
+}
+
+// ---------------------------------------------------------------------------
+// Permiso de descarga de multimedia por conversación
+// ---------------------------------------------------------------------------
+// Cada propietario guarda su propio interruptor; la descarga fuera de la
+// app solo se permite si TODOS los propietarios actuales lo tienen
+// activado (DM: ambos; grupo: todos los miembros; chat consigo mismo:
+// solo uno mismo). La clave de conversación es "dm:<min>:<max>" o
+// "sala:<id>", la misma forma que el contexto de cifrado del cliente.
+
+pub fn permiso_descarga_de(
+    db: &Connection,
+    usuario_id: i64,
+    conversacion: &str,
+) -> DbResult<bool> {
+    let valor: Option<i64> = db
+        .query_row(
+            "SELECT permitir FROM permisos_descarga
+              WHERE usuario_id = ?1 AND conversacion = ?2",
+            params![usuario_id, conversacion],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(valor.unwrap_or(0) != 0)
+}
+
+pub fn poner_permiso_descarga(
+    db: &Connection,
+    usuario_id: i64,
+    conversacion: &str,
+    permitir: bool,
+) -> DbResult<()> {
+    db.execute(
+        "INSERT INTO permisos_descarga
+             (usuario_id, conversacion, permitir, actualizado_en)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(usuario_id, conversacion)
+         DO UPDATE SET permitir = excluded.permitir,
+                       actualizado_en = excluded.actualizado_en",
+        params![usuario_id, conversacion, permitir as i64, ahora_iso()],
+    )?;
+    Ok(())
+}
+
+/// ¿Hay ya algún admin en la BD? (para no dar admin a registros nuevos)
+pub fn hay_admin(db: &Connection) -> DbResult<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM usuarios WHERE es_admin = 1)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )
 }

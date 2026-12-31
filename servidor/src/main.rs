@@ -39,9 +39,9 @@
 //!                    Render inyecta `PORT`; hay que leerlo de ahí.
 //! - `DATABASE_PATH`  ruta del archivo SQLite (defecto: `mensajeria.db`)
 //! - `UPLOADS_DIR`    carpeta de archivos cifrados (defecto: `uploads`)
-//! - `ADMIN_USUARIO`  opcional: nombre que entra como admin+aprobado al
-//!                    registrarse, y que se promueve a admin+aprobado al
-//!                    arrancar si ya existe en la BD.
+//! - `ADMIN_USUARIO`  opcional: nombre del admin sembrado desde el
+//!                    entorno (solo junto a `ADMIN_CLAVE`). Nadie se
+//!                    registra como admin desde la app.
 //! - `ADMIN_CLAVE`    opcional, junto a `ADMIN_USUARIO`: contraseña de
 //!                    ese admin. En cada arranque la cuenta se crea si
 //!                    no existe o se actualiza (clave incluida) si ya
@@ -137,6 +137,10 @@ struct AppState {
     clientes: Arc<Mutex<HashMap<i64, Vec<Conexion>>>>,
     /// Nombre del admin según `ADMIN_USUARIO` (si la variable está puesta).
     admin_usuario: Option<String>,
+    /// true si el admin se sembró desde el entorno (ADMIN_USUARIO +
+    /// ADMIN_CLAVE): esa cuenta no se puede desactivar/rechazar y
+    /// nadie puede registrarse como admin desde la app.
+    admin_sembrado: bool,
 }
 
 impl AppState {
@@ -857,7 +861,7 @@ async fn version_app() -> Json<Value> {
     let version = std::env::var("VERSION_APP")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "0.4.0".to_string());
+        .unwrap_or_else(|| "0.5.0".to_string());
     let url_descarga = std::env::var("URL_APK").unwrap_or_default();
     let notas = std::env::var("NOTAS_VERSION").unwrap_or_default();
     Json(json!({
@@ -898,8 +902,9 @@ async fn servidores_ice(AuthUser(_usuario): AuthUser) -> Json<Value> {
 }
 
 /// Registro con acceso limitado:
-/// - El primer usuario de la BD entra aprobado y admin.
-/// - Si el nombre coincide con `ADMIN_USUARIO`, aprobado y admin.
+/// - El admin NO se registra desde la app: se siembra desde el
+///   entorno (ADMIN_USUARIO + ADMIN_CLAVE). Solo sin variables y con
+///   la BD vacía el primer registro queda admin (bootstrap).
 /// - Con un código de invitación válido y sin usar, aprobado (el código
 ///   se consume; inválido o usado es 400, aunque fueras el primero/admin).
 /// - Sin código, queda "pendiente" hasta que el admin lo apruebe.
@@ -945,12 +950,16 @@ async fn registro(
         }
     }
 
+    // Admin: SOLO se siembra desde el entorno (ADMIN_USUARIO +
+    // ADMIN_CLAVE al arrancar). Registrarse desde la app nunca da
+    // admin si ya existe uno o si hay admin de entorno configurado.
+    // Único bootstrap: BD vacía y sin ADMIN_USUARIO -> el primer
+    // registro queda admin para no dejar la instalación sin gobierno.
     let es_primero = db::contar_usuarios(&db)? == 0;
-    let es_admin_env = state
-        .admin_usuario
-        .as_deref()
-        .map_or(false, |admin| admin.to_lowercase() == nombre.to_lowercase());
-    let (estado, es_admin) = if es_primero || es_admin_env {
+    let bootstrap = es_primero
+        && state.admin_usuario.is_none()
+        && !db::hay_admin(&db)?;
+    let (estado, es_admin) = if bootstrap {
         ("aprobado", true)
     } else if codigo_invitacion.is_some() {
         ("aprobado", false)
@@ -1208,6 +1217,19 @@ fn cambiar_estado_usuario(
         let db = state.db();
         let objetivo = db::usuario_por_id(&db, usuario_id)?
             .ok_or_else(|| ApiError::not_found("el usuario no existe"))?;
+        // La cuenta admin sembrada desde el entorno no se desactiva ni
+        // se rechaza desde el panel: se gobierna desde Render.
+        if state.admin_sembrado
+            && matches!(accion, "desactivar" | "rechazar")
+            && state
+                .admin_usuario
+                .as_deref()
+                .map_or(false, |a| a.to_lowercase() == objetivo.nombre.to_lowercase())
+        {
+            return Err(ApiError::forbidden(
+                "la cuenta admin del entorno no se puede desactivar desde la app",
+            ));
+        }
 
         let nuevo_estado = match (accion, objetivo.estado.as_str()) {
             ("aprobar", "pendiente") | ("aprobar", "rechazado") => "aprobado",
@@ -2055,6 +2077,123 @@ async fn subir_archivo_dm(
     subir_archivo_comun(&state, &usuario, DestinoArchivo::Dm(otro_id), multipart).await
 }
 
+
+// ---------------------------------------------------------------------------
+// Permiso de descarga de multimedia (ambos propietarios)
+// ---------------------------------------------------------------------------
+// Cada propietario tiene su interruptor por conversación. Descargar
+// fuera de la app (?descargar=1) solo se permite si TODOS lo tienen
+// activado: DM = ambos, grupo = todos los miembros actuales, chat
+// consigo mismo = uno mismo. Ver dentro de la app no cambia.
+
+#[derive(Deserialize)]
+struct PermisoDescargaEntrada {
+    permitir: bool,
+}
+
+/// Clave y propietarios de una conversación DM o sala.
+fn conversacion_descarga(
+    db: &Connection,
+    usuario_id: i64,
+    sala_id: Option<i64>,
+    dm_con: Option<i64>,
+) -> ApiResult<(String, Vec<i64>)> {
+    if let Some(sala_id) = sala_id {
+        exigir_miembro(db, sala_id, usuario_id)?;
+        let miembros = db::miembros_ids(db, sala_id)?;
+        Ok((format!("sala:{sala_id}"), miembros))
+    } else {
+        let otro = dm_con.ok_or_else(|| ApiError::bad_request("falta conversación"))?;
+        exigir_amistad(db, usuario_id, otro)?;
+        let (a, b) = if usuario_id <= otro {
+            (usuario_id, otro)
+        } else {
+            (otro, usuario_id)
+        };
+        let propietarios = if a == b { vec![a] } else { vec![a, b] };
+        Ok((format!("dm:{a}:{b}"), propietarios))
+    }
+}
+
+fn estado_permiso_descarga(
+    db: &Connection,
+    usuario_id: i64,
+    clave: &str,
+    propietarios: &[i64],
+) -> ApiResult<Value> {
+    let mut faltan = 0i64;
+    let mut mi_permiso = false;
+    for propietario in propietarios {
+        let permiso = db::permiso_descarga_de(db, *propietario, clave)?;
+        if *propietario == usuario_id {
+            mi_permiso = permiso;
+        }
+        if !permiso {
+            faltan += 1;
+        }
+    }
+    Ok(json!({
+        "mi_permiso": mi_permiso,
+        "todos": faltan == 0,
+        "faltan": faltan,
+        "propietarios": propietarios.len(),
+    }))
+}
+
+async fn obtener_permiso_descarga_dm(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(otro_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let db = state.db();
+    let (clave, propietarios) =
+        conversacion_descarga(&db, usuario.id, None, Some(otro_id))?;
+    Ok(Json(estado_permiso_descarga(&db, usuario.id, &clave, &propietarios)?))
+}
+
+async fn poner_permiso_descarga_dm(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(otro_id): Path<i64>,
+    Json(entrada): Json<PermisoDescargaEntrada>,
+) -> ApiResult<Json<Value>> {
+    let db = state.db();
+    let (clave, propietarios) =
+        conversacion_descarga(&db, usuario.id, None, Some(otro_id))?;
+    db::poner_permiso_descarga(&db, usuario.id, &clave, entrada.permitir)?;
+    Ok(Json(estado_permiso_descarga(&db, usuario.id, &clave, &propietarios)?))
+}
+
+async fn obtener_permiso_descarga_sala(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(sala_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let db = state.db();
+    let (clave, propietarios) =
+        conversacion_descarga(&db, usuario.id, Some(sala_id), None)?;
+    Ok(Json(estado_permiso_descarga(&db, usuario.id, &clave, &propietarios)?))
+}
+
+async fn poner_permiso_descarga_sala(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(sala_id): Path<i64>,
+    Json(entrada): Json<PermisoDescargaEntrada>,
+) -> ApiResult<Json<Value>> {
+    let db = state.db();
+    let (clave, propietarios) =
+        conversacion_descarga(&db, usuario.id, Some(sala_id), None)?;
+    db::poner_permiso_descarga(&db, usuario.id, &clave, entrada.permitir)?;
+    Ok(Json(estado_permiso_descarga(&db, usuario.id, &clave, &propietarios)?))
+}
+
+#[derive(Deserialize)]
+struct DescargarQuery {
+    #[serde(default)]
+    descargar: Option<String>,
+}
+
 /// Descarga del blob cifrado. Bearer obligatorio y autorización real:
 /// solo el autor o quien tiene copia del mensaje de ese archivo. Ser
 /// miembro de la sala NO basta (quien entró después no tiene copia ni
@@ -2066,6 +2205,7 @@ async fn descargar_archivo(
     State(state): State<AppState>,
     AuthUser(usuario): AuthUser,
     Path(archivo_id): Path<i64>,
+    Query(consulta): Query<DescargarQuery>,
 ) -> ApiResult<Response> {
     let nombre_disco = {
         let db = state.db();
@@ -2073,6 +2213,35 @@ async fn descargar_archivo(
             .ok_or_else(|| ApiError::not_found("el archivo no existe"))?;
         if !db::usuario_puede_descargar(&db, archivo_id, usuario.id)? {
             return Err(ApiError::not_found("el archivo no existe"));
+        }
+        // Descargar FUERA de la app exige el permiso de todos los
+        // propietarios de la conversación. Ver dentro no lo exige.
+        let quiere_descargar = matches!(
+            consulta.descargar.as_deref(),
+            Some("1") | Some("true") | Some("si")
+        );
+        if quiere_descargar {
+            let dm_con = if archivo.sala_id.is_none() {
+                // En DM, el otro propietario es dm_para o el autor.
+                Some(if archivo.autor_id == usuario.id {
+                    archivo.dm_para.unwrap_or(usuario.id)
+                } else {
+                    archivo.autor_id
+                })
+            } else {
+                None
+            };
+            let (clave, propietarios) = conversacion_descarga(
+                &db, usuario.id, archivo.sala_id, dm_con,
+            )?;
+            let estado = estado_permiso_descarga(
+                &db, usuario.id, &clave, &propietarios,
+            )?;
+            if estado["todos"] != json!(true) {
+                return Err(ApiError::forbidden(
+                    "la descarga necesita el permiso de todos en esta conversación",
+                ));
+            }
         }
         archivo.nombre_disco
     };
@@ -2619,8 +2788,8 @@ async fn main() {
     let ruta_db = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "mensajeria.db".to_owned());
     let uploads_dir =
         PathBuf::from(std::env::var("UPLOADS_DIR").unwrap_or_else(|_| "uploads".to_owned()));
-    // Admin por entorno (opcional): quien se registre con ese nombre
-    // entra admin+aprobado, y si ya existe se promueve al arrancar.
+    // Admin por entorno (opcional): solo se siembra con ADMIN_USUARIO
+    // + ADMIN_CLAVE; nadie se registra como admin desde la app.
     let admin_usuario = std::env::var("ADMIN_USUARIO")
         .ok()
         .map(|valor| valor.trim().to_owned())
@@ -2654,21 +2823,23 @@ async fn main() {
                 Err(e) => eprintln!("ADMIN_USUARIO: error al hashear la clave: {e}"),
             }
         }
-        (Some(admin), None) => match db::promover_admin_por_nombre(&conexion, admin) {
-            Ok(true) => println!("ADMIN_USUARIO: {admin} promovido a admin aprobado"),
-            Ok(false) => {
-                println!("ADMIN_USUARIO: {admin} aún no existe; será admin al registrarse")
-            }
-            Err(e) => eprintln!("ADMIN_USUARIO: error promoviendo a {admin}: {e}"),
-        },
+        (Some(admin), None) => {
+            // Sin ADMIN_CLAVE no se siembra ni se promueve a nadie: el
+            // admin no se crea registrándose desde la app.
+            eprintln!(
+                "ADMIN_USUARIO={admin} sin ADMIN_CLAVE: no se siembra admin;                  define también ADMIN_CLAVE en el entorno"
+            );
+        }
         _ => {}
     }
 
+    let admin_sembrado = admin_usuario.is_some() && admin_clave.is_some();
     let state = AppState {
         db: Arc::new(Mutex::new(conexion)),
         uploads_dir,
         clientes: Arc::new(Mutex::new(HashMap::new())),
         admin_usuario,
+        admin_sembrado,
     };
 
     // Efímeros vencidos mientras el servidor estuvo apagado: se borran
@@ -2747,6 +2918,14 @@ async fn main() {
         )
         .route("/api/salas/{id}/leidos", post(marcar_leidos_sala))
         .route("/api/dm/{id}/leidos", post(marcar_leidos_dm))
+        .route(
+            "/api/dm/{id}/permiso-descarga",
+            get(obtener_permiso_descarga_dm).post(poner_permiso_descarga_dm),
+        )
+        .route(
+            "/api/salas/{id}/permiso-descarga",
+            get(obtener_permiso_descarga_sala).post(poner_permiso_descarga_sala),
+        )
         .route("/api/archivos/{id}", get(descargar_archivo))
         .route("/api/eventos/{id}", delete(borrar_evento))
         .route("/ws", get(ws_handler))
