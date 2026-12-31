@@ -190,3 +190,14 @@ El artefacto se llama `chatfriend-apk-release`.
   WebCrypto y `getUserMedia` además exigen contexto seguro (https o
   localhost) en web.
 - Iconos sin generar (ver `src-tauri/icons/README.md`).
+
+## Actualización automática
+
+Al entrar, la app consulta `GET /api/version` en el servidor en
+silencio; si hay una versión mayor con URL de descarga, avisa y en
+Perfil aparece el botón "Descargar actualización", que abre el APK
+en el navegador del sistema para que Android lo instale encima
+(misma llave de firma, sin perder datos). También hay botón "Buscar
+actualización" manual en Perfil. La versión propia es la constante
+`VERSION_APP` en `src/main.js` y debe coincidir con `version` en
+`src-tauri/tauri.conf.json`: súbelas en cada release.
