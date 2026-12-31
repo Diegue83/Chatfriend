@@ -1,9 +1,9 @@
-# Mensajería en Rust — prototipo
+# Chatfriends — mensajería en Rust (prototipo)
 
 App sencilla y **privada** para mensajear con amigos: cada persona
 tiene sus propios chats — conversaciones privadas 1 a 1 con amigos
 aceptados y chats grupales — con **cifrado de extremo a extremo**,
-fotos y videos cifrados que solo se ven dentro de la app, llamadas
+fotos, videos y notas de voz cifrados que solo se ven/escuchan dentro de la app, mensajes efímeros opcionales, llamadas
 de audio (pensadas para seguir hablando mientras juegas) y agenda
 de eventos con recordatorio por conversación.
 
