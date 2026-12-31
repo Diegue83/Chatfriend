@@ -264,14 +264,14 @@ generado y declara el servicio y permisos en el
   las contraseñas de login, los tokens de sesión y los metadatos
   necesitan TLS. En Render ya viene HTTPS incluido; en un VPS pon
   Caddy o nginx con Let's Encrypt y usa `https://` / `wss://`.
-- **Servidor TURN**: las llamadas usan STUN público de Google, que
-  basta en muchas redes, pero entre redes con NAT estricto (datos
-  móviles, algunos routers) el audio P2P no conecta. Para llamadas
-  confiables monta un TURN (por ejemplo coturn) y agrégalo a la
-  configuración ICE en `app/src/main.js`.
-- **Notificaciones push**: sin FCM, los mensajes y recordatorios solo
-  llegan con la app abierta/conectada. Producción necesita Firebase
-  Cloud Messaging y registrar el token del dispositivo en el servidor.
+- **Servidor TURN**: la app pide `GET /api/ice` antes de llamar
+  (defecto: STUN de Google + TURN público de OpenRelay para atravesar
+  NAT estricto en pruebas). Para llamadas confiables monta coturn
+  propio y ponlo en `ICE_SERVERS_JSON` en Render.
+- **Notificaciones push**: sin FCM, los avisos llegan con la app viva
+  (plugin de notificaciones de Tauri); con la app cerrada no llega
+  nada. La solución real sin FCM es el servicio persistente de la
+  versión Kotlin.
 - **Firma del APK**: el workflow ya compila release firmado con una
   llave generada en GitHub (desechable por corrida si no fijas
   secrets; ver «Fijar la llave de firma» arriba). Para distribuir en

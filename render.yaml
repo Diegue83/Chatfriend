@@ -33,6 +33,18 @@ services:
       # usuario registrado ya queda admin automáticamente).
       - key: ADMIN_USUARIO
         sync: false
+      # Contraseña de ese admin. Con ambas variables, en cada arranque
+      # la cuenta se crea si no existe o se actualiza (clave incluida)
+      # si ya existe: el admin persiste aunque el disco efímero se
+      # borre, sin registrarlo a mano. Pon aquí la contraseña en
+      # Render; nunca va en el repo.
+      - key: ADMIN_CLAVE
+        sync: false
+      # Servidores ICE WebRTC (array JSON) para GET /api/ice. Vacío =
+      # STUN de Google + TURN público de OpenRelay (pruebas). Para uso
+      # serio pon tu TURN propio (coturn) aquí.
+      - key: ICE_SERVERS_JSON
+        sync: false
       # Actualización automática de la app (GET /api/version). Al
       # publicar una versión nueva: sube el APK a un lugar descargable
       # (GitHub Release o el propio servidor) y actualiza estas tres
