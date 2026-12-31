@@ -100,8 +100,10 @@ cargo run --release
 ```
 
 Queda escuchando en `http://0.0.0.0:8080`. Variables de entorno
-opcionales: `PORT`, `DATABASE_PATH` (default `mensajeria.db`),
-`UPLOADS_DIR` (default `uploads/`), `ADMIN_USUARIO` + `ADMIN_CLAVE`
+opcionales: `PORT`, `DATABASE_URL` (Postgres de Neon; si está, todo
+persiste ahí, blobs incluidos), `DATABASE_PATH` (SQLite si no hay
+`DATABASE_URL`, default `mensajeria.db`), `UPLOADS_DIR` (blobs en
+disco en modo SQLite, default `uploads/`), `ADMIN_USUARIO` + `ADMIN_CLAVE`
 (el admin se siembra desde el entorno; nadie se registra como admin
 desde la app. Solo sin variables y con la BD vacía el primer
 registro queda admin, como bootstrap).
@@ -127,6 +129,29 @@ listos. Pasos:
    incluido, es la que escribes en la app como servidor. Los
    WebSocket funcionan sobre esa misma URL (`wss://`).
 
+### Persistencia con Neon (recomendado, v0.6.0)
+
+Para que cuentas, historial y archivos sobrevivan a reinicios:
+
+1. Crea un proyecto gratuito en [neon.tech](https://neon.tech) y
+   copia su connection string
+   (`postgres://...?sslmode=require`).
+2. En Render → tu servicio → **Environment**, añade `DATABASE_URL`
+   con esa connection string y redespliega. En el log debe salir
+   `base de datos: Postgres (DATABASE_URL); blobs en archivos.datos`.
+3. Para las migraciones con Flyway, crea en GitHub (Settings →
+   Secrets and variables → Actions) el secreto `NEON_DATABASE_URL`
+   con la misma connection string y lanza a mano el workflow
+   *Migraciones de base de datos (Flyway + Neon)*. Es un secreto
+   distinto del de Render: uno es de runtime y otro de migraciones.
+4. Ojo al límite del plan gratuito de Neon: **~0.5 GB** de
+   almacenamiento y los blobs cuentan (cada archivo puede pesar
+   hasta 50 MB). Detalle completo, diagrama de tablas, restauración
+   y cómo añadir migraciones: `servidor/migraciones/README.md`.
+
+Sin `DATABASE_URL`, el servidor sigue con SQLite en el disco
+efímero de Render, como hasta v0.5.0.
+
 ### Caveats del plan gratuito
 
 - **Se duerme**: tras unos 15 minutos sin tráfico, el servicio se
@@ -134,24 +159,20 @@ listos. Pasos:
   decenas de segundos. Para chat entre amigos es tolerable; las
   llamadas y mensajes en vivo se cortan mientras duerme.
 - **Filesystem efímero**: el disco del contenedor se borra en cada
-  reinicio y cada redeploy. Como el prototipo guarda todo en SQLite
-  (`mensajeria.db`) y las fotos/videos en `uploads/`, **las cuentas,
-  el historial y los medios se pierden** al reiniciar. En el plan
-  gratuito sirve para probar, no para guardar la conversación.
+  reinicio y cada redeploy. Con `DATABASE_URL` (Neon) ya no importa:
+  cuentas, historial, eventos y blobs viven en Postgres. Sin ella,
+  SQLite (`mensajeria.db`) + `uploads/` **se pierden** al reiniciar.
 - **Opciones para que los datos duren**:
-  - **Postgres de Render** para cuentas/salas/mensajes/eventos. La
-    capa de datos del servidor está encapsulada en su propio módulo
-    con SQL portable, pensado para cambiar SQLite por Postgres
-    (con `sqlx` o `tokio-postgres`) sin reescribir los handlers.
-    Ojo: el Postgres gratuito de Render también tiene límites y
-    caducidad; revisa las condiciones vigentes.
+  - **Neon (v0.6.0, recomendado)**: ver la sección anterior. La capa
+    de datos (`servidor/src/db.rs`) habla un solo SQL con dos
+    motores (Postgres/SQLite) sin tocar los handlers, y el esquema
+    se versiona con Flyway en `servidor/migraciones/`.
   - **Disco persistente de Render** (planes de pago): monta un disco
     y apunta `DATABASE_PATH` y `UPLOADS_DIR` dentro de él; el
     `render.yaml` trae el bloque comentado listo para descomentar.
-  - **Medios en almacenamiento externo**: guardar fotos/videos en
-    Cloudflare R2 o Supabase Storage (ambos con capa gratuita) y
-    dejar en la base solo la URL. Es lo más robusto si el chat crece,
-    porque los videos llenan cualquier disco chico.
+  - **Medios en almacenamiento externo**: si los blobs llenan la
+    cuota de Neon, guardar fotos/videos en Cloudflare R2 o Supabase
+    Storage y dejar en la base solo la referencia.
 - El plan gratuito también limita horas de cómputo al mes y ancho de
   banda; revisa los límites vigentes en Render antes de depender de él.
 
@@ -335,7 +356,7 @@ misma llave fija. Para publicar una versión nueva:
 3. Sube el APK a un lugar descargable con enlace directo: un GitHub
    Release público, o cualquier hosting de archivos. El repo es
    privado, así que el enlace debe ser accesible sin iniciar sesión.
-4. En Render, actualiza las variables `VERSION_APP` (ej. `0.5.0`),
+4. En Render, actualiza las variables `VERSION_APP` (ej. `0.6.0`),
    `URL_APK` (enlace directo al APK) y `NOTAS_VERSION` (qué cambió,
    en una línea). Al guardar, Render redespliega el servidor.
 5. Tus amigos verán el aviso al abrir la app. Sin `URL_APK` o con la
@@ -353,3 +374,18 @@ envío de archivo con previsualización/ajuste/texto/efímero, sección
 Info con multimedia compartida, descarga solo con permiso de todos,
 fondos de chat y colores/transparencia/difuminado de burbujas, y
 panel de stickers cerrable sin seleccionar.
+
+## Novedades v0.6.0
+
+Persistencia real: con `DATABASE_URL` el servidor guarda todo en
+Postgres de Neon (cuentas, historial cifrado, eventos, foto de
+perfil y blobs multimedia en BYTEA), así los datos sobreviven al
+disco efímero de Render; sin la variable, SQLite como siempre. El
+esquema se gestiona con migraciones Flyway versionadas
+(`servidor/migraciones/`) aplicadas por GitHub Actions con el
+secreto `NEON_DATABASE_URL`, separado del `DATABASE_URL` de runtime.
+Ojo al límite de almacenamiento gratuito de Neon (~0.5 GB, blobs
+incluidos). La política de borrar mensajes tras entrega queda
+preparada pero desactivada (`BORRAR_TRAS_ENTREGA=false`) hasta
+aprobar su impacto en el historial. Sin cambios de API ni de
+cliente. Guía completa: `servidor/migraciones/README.md`.

@@ -209,3 +209,12 @@ en el navegador del sistema para que Android lo instale encima
 actualización" manual en Perfil. La versión propia es la constante
 `VERSION_APP` en `src/main.js` y debe coincidir con `version` en
 `src-tauri/tauri.conf.json`: súbelas en cada release.
+
+
+## v0.5.0
+
+Atrás del SO por capas, info del chat con multimedia compartida y
+permiso de descarga de todos, perfil desde la cabecera, previa de
+archivo con ajuste/texto/efímero, apariencia (fondo, burbujas,
+transparencia, difuminado) guardada en el dispositivo, stickers
+cerrables y diagnóstico de llamada en Perfil con prueba ICE.

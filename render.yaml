@@ -4,10 +4,12 @@
 #
 # OJO con el plan gratuito (ver README, sección "Desplegar en Render"):
 # - El servicio se duerme tras ~15 min sin tráfico y tarda en despertar.
-# - El filesystem es efímero: la base SQLite y las fotos/videos subidas
-#   se pierden en cada reinicio/redeploy. Para datos que duren, usa
-#   Postgres de Render y/o un disco persistente (de pago), o guarda los
-#   medios en almacenamiento externo (Cloudflare R2, Supabase Storage).
+# - El filesystem es efímero. Con DATABASE_URL (Postgres de Neon) las
+#   cuentas, el historial y los blobs persisten fuera de Render y
+#   sobreviven a reinicios/redeploys. Sin DATABASE_URL se usa SQLite
+#   en el disco efímero y todo se pierde, como hasta v0.5.0.
+# - Neon gratuito limita el almacenamiento (~0.5 GB) y los blobs
+#   cuentan: cada archivo puede pesar hasta 50 MB.
 
 services:
   - type: web
@@ -20,17 +22,24 @@ services:
     healthCheckPath: /api/salud
     envVars:
       # Render inyecta PORT automáticamente; el servidor lo lee de ahí.
-      # Estas dos rutas viven en el filesystem efímero del plan gratuito.
+      # Connection string de Neon (postgres://...?sslmode=require).
+      # sync: false = Render te pide el valor y no lo guarda en el
+      # repo. Es el secreto de RUNTIME; el de migraciones de GitHub
+      # Actions es NEON_DATABASE_URL, otro secreto distinto (ver
+      # servidor/migraciones/README.md). Sin esta variable el
+      # servidor cae a SQLite efímero.
+      - key: DATABASE_URL
+        sync: false
+      # Solo se usan sin DATABASE_URL (modo SQLite): rutas en el
+      # filesystem efímero del plan gratuito.
       - key: DATABASE_PATH
         value: /app/mensajeria.db
       - key: UPLOADS_DIR
         value: /app/uploads
-      # Opcional: nombre de usuario administrador. Quien se registre con
-      # ese nombre entra como admin aprobado (puede invitar/aprobar), y
-      # si ya existe en la BD se promueve a admin en cada arranque.
-      # sync: false = Render te pide el valor al crear el Blueprint y no
-      # lo guarda en el repo; déjalo vacío si no lo necesitas (el primer
-      # usuario registrado ya queda admin automáticamente).
+      # Nombre del admin sembrado desde el entorno (con ADMIN_CLAVE).
+      # Nadie se registra como admin desde la app. sync: false = Render
+      # te pide el valor y no lo guarda en el repo. Sin variables y con
+      # la BD vacía, el primer registro queda admin (bootstrap).
       - key: ADMIN_USUARIO
         sync: false
       # Contraseña de ese admin. Con ambas variables, en cada arranque
@@ -56,7 +65,13 @@ services:
         sync: false
       - key: NOTAS_VERSION
         sync: false
-    # Para persistencia real (planes de pago), descomenta el disco y
+      # Política de borrado de mensajes tras entrega: preparada pero
+      # DESACTIVADA (defecto false; en true el servidor solo avisa
+      # por log y no borra nada hasta aprobar el cambio). No la
+      # actives sin leer el impacto en servidor/migraciones/README.md.
+      - key: BORRAR_TRAS_ENTREGA
+        value: "false"
+    # Alternativa a Neon en planes de pago: descomenta el disco y
     # apunta DATABASE_PATH y UPLOADS_DIR dentro de /var/data:
     # disk:
     #   name: datos-mensajeria

@@ -58,7 +58,7 @@ const SERVIDOR = "https://chatfriend-vkob.onrender.com";
 // Versión de esta compilación. Debe coincidir con "version" en
 // app/src-tauri/tauri.conf.json: súbela en cada release o la
 // actualización automática no detectará la versión nueva.
-const VERSION_APP = "0.5.0";
+const VERSION_APP = "0.6.0";
 
 
 const LS = {

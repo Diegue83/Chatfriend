@@ -66,43 +66,103 @@
 //!   propósito, porque no se puede cifrar retroactivamente sin las
 //!   claves de los clientes.
 //!
-//! ## Migración futura a Postgres (p. ej. en Render, donde el disco es efímero)
+//! ## Motores: Postgres (Neon) con fallback SQLite (v0.6.0)
 //!
-//! Hoy: SQLite vía rusqlite, una conexión tras un `Mutex` en `AppState`.
-//! Con Postgres cambiaría solo este módulo (y el tipo de conexión en
-//! `AppState`), así:
+//! La API de este módulo sigue siendo síncrona y por entidad: cada
+//! función recibe `&Conexion`. `Conexion` es una capa propia con dos
+//! motores intercambiables tras el `Mutex` de `AppState`:
 //!
-//! - Driver: `sqlx` (con pool `PgPool`, async) o `tokio-postgres`. Las
-//!   funciones de aquí pasarían a ser `async fn` recibiendo `&PgPool` en
-//!   vez de `&Connection`, y `DbError` sería `sqlx::Error`. Los handlers
-//!   solo tendrían que añadir `.await` a las llamadas.
-//! - Placeholders: `?1, ?2, ...` (SQLite) -> `$1, $2, ...` (Postgres).
-//!   Por eso aquí se usa SQL estándar portable: `LOWER(...)` para comparar
-//!   nombres sin distinguir mayúsculas (en vez de `COLLATE NOCASE`),
-//!   subconsultas `EXISTS`, joins y `ORDER BY` comunes. La migración con
-//!   `PRAGMA table_info` / `ALTER TABLE` es específica de SQLite y
-//!   desaparecería (en Postgres se usaría una herramienta de migraciones).
-//! - Esquema: `INTEGER PRIMARY KEY AUTOINCREMENT` -> `BIGINT GENERATED
-//!   ALWAYS AS IDENTITY` (o `BIGSERIAL`); `es_admin`/`avisado`
-//!   `INTEGER 0/1` -> `BOOLEAN`; para unicidad de nombre sin distinguir
-//!   mayúsculas, índice único sobre `LOWER(nombre)`.
-//! - Ids generados: `last_insert_rowid()` -> cláusula `RETURNING id` en
-//!   el `INSERT`. Ya está encapsulado dentro de cada función `crear_*` /
-//!   `insertar_*`, así que fuera de aquí nadie lo nota.
-//! - `EXISTS(...)` en SQLite devuelve 0/1 y rusqlite lo mapea a `bool`;
-//!   en Postgres devuelve `boolean` directamente: mismo código de uso.
-//! - La cadena de conexión vendría de `DATABASE_URL` (Render la inyecta)
-//!   en vez de `DATABASE_PATH`.
+//! - Si existe `DATABASE_URL` (p. ej. la connection string de Neon,
+//!   `postgres://...?sslmode=require`), se usa Postgres con el cliente
+//!   síncrono del crate `postgres` + TLS (`postgres-native-tls`). Una
+//!   sola conexión: a esta escala basta, y si Neon la cierra por
+//!   inactividad, la siguiente operación fuera de transacción
+//!   reconecta y reintenta una vez. Al arrancar se reintenta con
+//!   backoff unos segundos por si Neon está despertando.
+//! - Si no, SQLite como siempre (`DATABASE_PATH`), con los blobs en
+//!   disco (`UPLOADS_DIR`). En Render eso sigue siendo efímero.
+//!
+//! Todo el SQL de abajo se escribe una sola vez, en un dialecto común:
+//! placeholders `?1, ?2, ...` (la capa los traduce a `$1, $2, ...` en
+//! Postgres), booleanos como `TRUE`/`FALSE` y parámetros `bool`
+//! (SQLite los guarda 0/1; Postgres, `BOOLEAN`), `ON CONFLICT ... DO
+//! UPDATE` con `excluded.` (válido en ambos) y nada de funciones
+//! específicas de un motor. Los ids generados salen de
+//! `Conexion::insertar` (`last_insert_rowid` en SQLite,
+//! `RETURNING id` en Postgres). En Postgres las columnas enteras son
+//! `BIGINT` (los parámetros viajan como `i64`), la foto de perfil y
+//! los blobs de `archivos.datos` son `BYTEA` (en SQLite, `BLOB`).
+//!
+//! Blobs multimedia: con Postgres el blob cifrado vive en
+//! `archivos.datos` (BYTEA) y persiste con el resto de la BD; sin
+//! `DATABASE_URL` va a disco como antes y `datos` queda NULL. Ojo al
+//! límite de almacenamiento del plan gratuito de Neon (~0.5 GB):
+//! cada archivo sigue pudiendo pesar hasta 50 MB, así que unos pocos
+//! vídeos llenan la cuota; los efímeros ayudan porque la limpieza
+//! borra la fila (y con ella el BYTEA).
+
+use std::cell::RefCell;
+use std::fmt;
+use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
 use rand::Rng;
-use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-/// Error de la capa de datos. Al migrar a Postgres sería `sqlx::Error`;
-/// `main.rs` solo lo convierte a respuesta 500, sin mirar su interior.
-pub type DbError = rusqlite::Error;
+/// Error de la capa de datos, sea cual sea el motor. `main.rs` solo lo
+/// convierte a respuesta 500, sin mirar su interior.
+#[derive(Debug)]
+pub enum DbError {
+    Sqlite(rusqlite::Error),
+    Postgres(postgres::Error),
+    /// `query_row` sin filas (equivalente al `QueryReturnedNoRows` de
+    /// rusqlite): `Opcional::optional` lo convierte en `None`.
+    SinFilas,
+    Otro(String),
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DbError::Sqlite(e) => write!(f, "sqlite: {e}"),
+            DbError::Postgres(e) => write!(f, "postgres: {e}"),
+            DbError::SinFilas => write!(f, "la consulta no devolvió filas"),
+            DbError::Otro(mensaje) => write!(f, "{mensaje}"),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(e: rusqlite::Error) -> Self {
+        DbError::Sqlite(e)
+    }
+}
+
+impl From<postgres::Error> for DbError {
+    fn from(e: postgres::Error) -> Self {
+        DbError::Postgres(e)
+    }
+}
+
 pub type DbResult<T> = Result<T, DbError>;
+
+/// Como el `OptionalExtension` de rusqlite: `query_row(...).optional()`
+/// devuelve `None` si no hubo fila, y propaga cualquier otro error.
+trait Opcional<T> {
+    fn optional(self) -> DbResult<Option<T>>;
+}
+
+impl<T> Opcional<T> for DbResult<T> {
+    fn optional(self) -> DbResult<Option<T>> {
+        match self {
+            Ok(valor) => Ok(Some(valor)),
+            Err(DbError::SinFilas) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
 
 /// Alfabeto sin caracteres ambiguos (0/O, 1/I/L) para códigos legibles.
 pub const ALFABETO_CODIGO: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -125,6 +185,675 @@ fn ahora_iso() -> String {
 /// como instantes: mismo ancho, misma zona, milisegundos siempre.
 fn ahora_iso_utc() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+// ---------------------------------------------------------------------------
+// Capa de conexión: un solo SQL, dos motores (SQLite / Postgres)
+// ---------------------------------------------------------------------------
+//
+// Las funciones por entidad de abajo usan una API mínima con la misma
+// forma que la de rusqlite (`execute`, `query_row`, `prepare` +
+// `query_map`, `execute_batch`, `unchecked_transaction`), así que el
+// SQL se escribe una vez con placeholders `?N` y la capa traduce:
+//
+// - Parámetros: `params![...]` (macro propia) convierte cada valor a
+//   `Valor` clonándolo; a esta escala clonar strings es irrelevante y
+//   evita lifetimes en la API. Los NULL van tipados (`NuloEntero`,
+//   `NuloTexto`, `NuloBytes`) porque Postgres exige saber el tipo de
+//   cada parámetro también cuando es NULL.
+// - Filas: `Fila` guarda `Valor`s ya convertidos; `row.get::<T>(i)`
+//   convierte con tolerancia entre motores (un booleano de Postgres
+//   se puede leer como `i64` 0/1 y un 0/1 de SQLite como `bool`, un
+//   `COUNT(*)` es `i64` en ambos).
+// - Transacciones: `BEGIN`/`COMMIT`/`ROLLBACK` explícitos sobre la
+//   única conexión; si el `Transaccion` se suelta sin `commit`
+//   (p. ej. un `?` que sale antes), su `Drop` hace ROLLBACK.
+
+/// Un valor que viaja como parámetro o vuelve en una fila.
+#[derive(Clone, Debug)]
+enum Valor {
+    NuloEntero,
+    NuloTexto,
+    NuloBytes,
+    Entero(i64),
+    Texto(String),
+    Booleano(bool),
+    Bytes(Vec<u8>),
+}
+
+/// Conversión a `Valor` para la macro `params!`: se invoca sobre una
+/// referencia al valor escrito, así `params![copia.iv]` clona el
+/// string en vez de moverlo fuera de la copia prestada.
+trait AValor {
+    fn a_valor(&self) -> Valor;
+}
+
+impl AValor for i64 {
+    fn a_valor(&self) -> Valor {
+        Valor::Entero(*self)
+    }
+}
+impl AValor for bool {
+    fn a_valor(&self) -> Valor {
+        Valor::Booleano(*self)
+    }
+}
+impl AValor for String {
+    fn a_valor(&self) -> Valor {
+        Valor::Texto(self.clone())
+    }
+}
+impl AValor for &str {
+    fn a_valor(&self) -> Valor {
+        Valor::Texto((*self).to_owned())
+    }
+}
+impl AValor for &[u8] {
+    fn a_valor(&self) -> Valor {
+        Valor::Bytes(self.to_vec())
+    }
+}
+impl AValor for Option<i64> {
+    fn a_valor(&self) -> Valor {
+        match self {
+            Some(v) => Valor::Entero(*v),
+            None => Valor::NuloEntero,
+        }
+    }
+}
+impl AValor for Option<String> {
+    fn a_valor(&self) -> Valor {
+        match self {
+            Some(v) => Valor::Texto(v.clone()),
+            None => Valor::NuloTexto,
+        }
+    }
+}
+impl AValor for Option<&str> {
+    fn a_valor(&self) -> Valor {
+        match self {
+            Some(v) => Valor::Texto((*v).to_owned()),
+            None => Valor::NuloTexto,
+        }
+    }
+}
+impl AValor for Option<&String> {
+    fn a_valor(&self) -> Valor {
+        match self {
+            Some(v) => Valor::Texto((*v).clone()),
+            None => Valor::NuloTexto,
+        }
+    }
+}
+impl AValor for Option<&[u8]> {
+    fn a_valor(&self) -> Valor {
+        match self {
+            Some(v) => Valor::Bytes(v.to_vec()),
+            None => Valor::NuloBytes,
+        }
+    }
+}
+
+/// Sustituye al `params!` de rusqlite: `params![a, b]` -> `Vec<Valor>`.
+macro_rules! params {
+    () => {
+        Vec::<Valor>::new()
+    };
+    ($($valor:expr),+ $(,)?) => {
+        vec![$(AValor::a_valor(&$valor)),+]
+    };
+}
+
+/// Una fila ya convertida a `Valor`s, en el orden del SELECT.
+struct Fila {
+    valores: Vec<Valor>,
+}
+
+trait DesdeValor: Sized {
+    fn desde_valor(valor: &Valor) -> DbResult<Self>;
+}
+
+impl DesdeValor for i64 {
+    fn desde_valor(valor: &Valor) -> DbResult<Self> {
+        match valor {
+            Valor::Entero(v) => Ok(*v),
+            // BOOLEAN de Postgres leído como 0/1 (es_admin, tiene_foto).
+            Valor::Booleano(v) => Ok(*v as i64),
+            otro => Err(DbError::Otro(format!("se esperaba entero, llegó {otro:?}"))),
+        }
+    }
+}
+
+impl DesdeValor for bool {
+    fn desde_valor(valor: &Valor) -> DbResult<Self> {
+        match valor {
+            Valor::Booleano(v) => Ok(*v),
+            // EXISTS(...) en SQLite devuelve 0/1.
+            Valor::Entero(v) => Ok(*v != 0),
+            otro => Err(DbError::Otro(format!("se esperaba booleano, llegó {otro:?}"))),
+        }
+    }
+}
+
+impl DesdeValor for String {
+    fn desde_valor(valor: &Valor) -> DbResult<Self> {
+        match valor {
+            Valor::Texto(v) => Ok(v.clone()),
+            otro => Err(DbError::Otro(format!("se esperaba texto, llegó {otro:?}"))),
+        }
+    }
+}
+
+impl DesdeValor for Vec<u8> {
+    fn desde_valor(valor: &Valor) -> DbResult<Self> {
+        match valor {
+            Valor::Bytes(v) => Ok(v.clone()),
+            otro => Err(DbError::Otro(format!("se esperaba bytes, llegó {otro:?}"))),
+        }
+    }
+}
+
+impl<T: DesdeValor> DesdeValor for Option<T> {
+    fn desde_valor(valor: &Valor) -> DbResult<Self> {
+        match valor {
+            Valor::NuloEntero | Valor::NuloTexto | Valor::NuloBytes => Ok(None),
+            otro => T::desde_valor(otro).map(Some),
+        }
+    }
+}
+
+impl Fila {
+    fn get<T: DesdeValor>(&self, indice: usize) -> DbResult<T> {
+        let valor = self.valores.get(indice).ok_or_else(|| {
+            DbError::Otro(format!("la fila no tiene columna {indice}"))
+        })?;
+        T::desde_valor(valor)
+    }
+}
+
+enum Motor {
+    Sqlite(rusqlite::Connection),
+    Postgres(Box<postgres::Client>),
+}
+
+struct Interior {
+    motor: Motor,
+    /// Connection string para reconectar si Neon cierra la conexión
+    /// por inactividad. Solo vive en memoria; nunca se imprime.
+    url_postgres: Option<String>,
+    en_transaccion: bool,
+}
+
+/// La conexión única del servidor (tras el `Mutex` de `AppState`).
+/// Interior mutable con `RefCell`: los métodos toman `&self` como los
+/// de rusqlite, y el `Mutex` exterior garantiza que nunca hay dos
+/// hilos dentro a la vez. Cada operación toma el préstamo solo
+/// durante su ejecución, nunca a través de un `.await` (esta capa es
+/// síncrona) ni mientras se llama a otra función de este módulo.
+pub struct Conexion {
+    interior: RefCell<Interior>,
+}
+
+impl Conexion {
+    /// Abre el motor según el entorno: Postgres si hay `DATABASE_URL`
+    /// no vacía; si no, el archivo SQLite de `DATABASE_PATH`
+    /// (defecto `mensajeria.db`), como hasta v0.5.0.
+    pub fn abrir_desde_entorno() -> Result<Conexion, String> {
+        let url = std::env::var("DATABASE_URL")
+            .ok()
+            .map(|valor| valor.trim().to_owned())
+            .filter(|valor| !valor.is_empty());
+        if let Some(url) = url {
+            let cliente = conectar_postgres_con_reintentos(&url)?;
+            return Ok(Conexion {
+                interior: RefCell::new(Interior {
+                    motor: Motor::Postgres(Box::new(cliente)),
+                    url_postgres: Some(url),
+                    en_transaccion: false,
+                }),
+            });
+        }
+        let ruta = std::env::var("DATABASE_PATH")
+            .unwrap_or_else(|_| "mensajeria.db".to_owned());
+        let conexion = rusqlite::Connection::open(&ruta)
+            .map_err(|e| format!("no se pudo abrir la base de datos {ruta}: {e}"))?;
+        Ok(Conexion {
+            interior: RefCell::new(Interior {
+                motor: Motor::Sqlite(conexion),
+                url_postgres: None,
+                en_transaccion: false,
+            }),
+        })
+    }
+
+    pub fn es_postgres(&self) -> bool {
+        matches!(self.interior.borrow().motor, Motor::Postgres(_))
+    }
+
+    /// Ejecuta una operación sobre el motor. Si es Postgres, no hay
+    /// transacción abierta y el error es "conexión cerrada" (Neon
+    /// duerme el compute y cierra conexiones ociosas), reconecta y
+    /// reintenta UNA vez. Dentro de transacción no se reintenta:
+    /// la transacción se perdió con la conexión y reejecutar solo
+    /// la última sentencia rompería la atomicidad; el error sube y
+    /// la siguiente petición ya entra por la conexión nueva que
+    /// abre el reintento de su primera operación... salvo que esa
+    /// primera operación sea el BEGIN, que también pasa por aquí
+    /// con `en_transaccion` aún en false y sí reconecta.
+    fn con_reintento<T>(
+        &self,
+        mut operacion: impl FnMut(&mut Motor) -> DbResult<T>,
+    ) -> DbResult<T> {
+        let mut interior = self.interior.borrow_mut();
+        match operacion(&mut interior.motor) {
+            Ok(valor) => Ok(valor),
+            Err(error) => {
+                let reconectar = matches!(interior.motor, Motor::Postgres(_))
+                    && !interior.en_transaccion
+                    && matches!(&error, DbError::Postgres(e) if e.is_closed());
+                if !reconectar {
+                    return Err(error);
+                }
+                let url = interior
+                    .url_postgres
+                    .clone()
+                    .expect("motor Postgres con su URL guardada");
+                match conectar_postgres(&url) {
+                    Ok(cliente) => {
+                        eprintln!("postgres: conexión cerrada, reconectado; reintentando");
+                        interior.motor = Motor::Postgres(Box::new(cliente));
+                        operacion(&mut interior.motor)
+                    }
+                    Err(_) => Err(error),
+                }
+            }
+        }
+    }
+
+    /// INSERT/UPDATE/DELETE: devuelve filas afectadas.
+    fn execute(&self, sql: &str, parametros: Vec<Valor>) -> DbResult<u64> {
+        self.con_reintento(|motor| ejecutar_en(motor, sql, &parametros))
+    }
+
+    /// INSERT en una tabla con `id` generado: devuelve ese id
+    /// (`last_insert_rowid` en SQLite, `RETURNING id` en Postgres).
+    fn insertar(&self, sql: &str, parametros: Vec<Valor>) -> DbResult<i64> {
+        self.con_reintento(|motor| insertar_en(motor, sql, &parametros))
+    }
+
+    /// Varias sentencias sin parámetros (esquema, PRAGMAs).
+    fn execute_batch(&self, sql: &str) -> DbResult<()> {
+        self.con_reintento(|motor| lote_en(motor, sql))
+    }
+
+    fn consultar(&self, sql: &str, parametros: &[Valor]) -> DbResult<Vec<Fila>> {
+        self.con_reintento(|motor| consultar_en(motor, sql, parametros))
+    }
+
+    /// Primera fila o `DbError::SinFilas` (ver `Opcional`).
+    fn query_row<T>(
+        &self,
+        sql: &str,
+        parametros: Vec<Valor>,
+        mut mapear: impl FnMut(&Fila) -> DbResult<T>,
+    ) -> DbResult<T> {
+        let filas = self.consultar(sql, &parametros)?;
+        let fila = filas.into_iter().next().ok_or(DbError::SinFilas)?;
+        mapear(&fila)
+    }
+
+    fn prepare(&self, sql: &str) -> DbResult<Preparada<'_>> {
+        Ok(Preparada {
+            conexion: self,
+            sql: sql.to_owned(),
+        })
+    }
+
+    /// Abre transacción sobre la conexión única. El `Transaccion`
+    /// resultante se usa como `&Conexion` (Deref) y hay que llamar
+    /// a `commit`; soltarlo sin commit hace ROLLBACK.
+    fn unchecked_transaction(&self) -> DbResult<Transaccion<'_>> {
+        self.execute("BEGIN", params![])?;
+        self.interior.borrow_mut().en_transaccion = true;
+        Ok(Transaccion {
+            conexion: self,
+            confirmada: false,
+        })
+    }
+}
+
+/// Consulta preparada en el sentido de rusqlite, pero sin preparar de
+/// verdad: guarda el SQL y `query_map` lo ejecuta y mapea las filas.
+/// Devuelve un iterador de `DbResult<T>` para que el `.collect()`
+/// de cada función siga funcionando tal cual.
+struct Preparada<'a> {
+    conexion: &'a Conexion,
+    sql: String,
+}
+
+impl Preparada<'_> {
+    fn query_map<T>(
+        &self,
+        parametros: Vec<Valor>,
+        mut mapear: impl FnMut(&Fila) -> DbResult<T>,
+    ) -> DbResult<std::vec::IntoIter<DbResult<T>>> {
+        let filas = self.conexion.consultar(&self.sql, &parametros)?;
+        let mapeadas: Vec<DbResult<T>> =
+            filas.iter().map(|fila| mapear(fila)).collect();
+        Ok(mapeadas.into_iter())
+    }
+}
+
+struct Transaccion<'a> {
+    conexion: &'a Conexion,
+    confirmada: bool,
+}
+
+impl std::ops::Deref for Transaccion<'_> {
+    type Target = Conexion;
+
+    fn deref(&self) -> &Conexion {
+        self.conexion
+    }
+}
+
+impl Transaccion<'_> {
+    fn commit(mut self) -> DbResult<()> {
+        // Marcar antes de ejecutar: si el COMMIT falla (conexión
+        // muerta), el Drop no debe intentar un ROLLBACK sobre una
+        // transacción que ya no existe.
+        self.confirmada = true;
+        let resultado = self.conexion.execute("COMMIT", params![]);
+        self.conexion.interior.borrow_mut().en_transaccion = false;
+        resultado.map(|_| ())
+    }
+}
+
+impl Drop for Transaccion<'_> {
+    fn drop(&mut self) {
+        if !self.confirmada {
+            let _ = self.conexion.execute("ROLLBACK", params![]);
+            self.conexion.interior.borrow_mut().en_transaccion = false;
+        }
+    }
+}
+
+/// `?1, ?2, ...` (dialecto común de este módulo) -> `$1, $2, ...`
+/// de Postgres. Un `?` sin número no se usa en este módulo; si
+/// apareciera, se numera en orden de aparición. Ojo: no distingue
+/// `?` dentro de literales de texto; el SQL de aquí no los lleva.
+fn traducir_placeholders(sql: &str) -> String {
+    let mut salida = String::with_capacity(sql.len());
+    let mut caracteres = sql.chars().peekable();
+    let mut siguiente_sin_numero = 0usize;
+    while let Some(caracter) = caracteres.next() {
+        if caracter != '?' {
+            salida.push(caracter);
+            continue;
+        }
+        let mut numero = String::new();
+        while let Some(digito) = caracteres.peek() {
+            if digito.is_ascii_digit() {
+                numero.push(*digito);
+                caracteres.next();
+            } else {
+                break;
+            }
+        }
+        if numero.is_empty() {
+            siguiente_sin_numero += 1;
+            numero = siguiente_sin_numero.to_string();
+        }
+        salida.push('$');
+        salida.push_str(&numero);
+    }
+    salida
+}
+
+fn valor_a_sqlite(valor: &Valor) -> rusqlite::types::Value {
+    use rusqlite::types::Value;
+    match valor {
+        Valor::NuloEntero | Valor::NuloTexto | Valor::NuloBytes => Value::Null,
+        Valor::Entero(v) => Value::Integer(*v),
+        Valor::Texto(v) => Value::Text(v.clone()),
+        Valor::Booleano(v) => Value::Integer(*v as i64),
+        Valor::Bytes(v) => Value::Blob(v.clone()),
+    }
+}
+
+/// Parámetro Postgres con su tipo concreto: el NULL también va
+/// tipado (`Option::<i64>::None` etc.), porque el servidor infiere
+/// el tipo de cada `$N` y un NULL sin tipo no se puede enviar.
+fn valor_a_postgres(
+    valor: &Valor,
+) -> Box<dyn postgres::types::ToSql + Sync> {
+    match valor {
+        Valor::NuloEntero => Box::new(Option::<i64>::None),
+        Valor::NuloTexto => Box::new(Option::<String>::None),
+        Valor::NuloBytes => Box::new(Option::<Vec<u8>>::None),
+        Valor::Entero(v) => Box::new(*v),
+        Valor::Texto(v) => Box::new(v.clone()),
+        Valor::Booleano(v) => Box::new(*v),
+        Valor::Bytes(v) => Box::new(v.clone()),
+    }
+}
+
+fn parametros_postgres(
+    parametros: &[Valor],
+) -> Vec<Box<dyn postgres::types::ToSql + Sync>> {
+    parametros.iter().map(valor_a_postgres).collect()
+}
+
+fn ejecutar_en(motor: &mut Motor, sql: &str, parametros: &[Valor]) -> DbResult<u64> {
+    match motor {
+        Motor::Sqlite(conexion) => {
+            let valores: Vec<rusqlite::types::Value> =
+                parametros.iter().map(valor_a_sqlite).collect();
+            let afectadas =
+                conexion.execute(sql, rusqlite::params_from_iter(valores))?;
+            Ok(afectadas as u64)
+        }
+        Motor::Postgres(cliente) => {
+            let cajas = parametros_postgres(parametros);
+            let referencias: Vec<&(dyn postgres::types::ToSql + Sync)> =
+                cajas.iter().map(|caja| &**caja).collect();
+            let sql_pg = traducir_placeholders(sql);
+            Ok(cliente.execute(sql_pg.as_str(), &referencias[..])?)
+        }
+    }
+}
+
+fn insertar_en(motor: &mut Motor, sql: &str, parametros: &[Valor]) -> DbResult<i64> {
+    if matches!(motor, Motor::Sqlite(_)) {
+        ejecutar_en(motor, sql, parametros)?;
+        return match motor {
+            Motor::Sqlite(conexion) => Ok(conexion.last_insert_rowid()),
+            Motor::Postgres(_) => unreachable!("el motor no cambia al insertar"),
+        };
+    }
+    match motor {
+        Motor::Postgres(cliente) => {
+            let cajas = parametros_postgres(parametros);
+            let referencias: Vec<&(dyn postgres::types::ToSql + Sync)> =
+                cajas.iter().map(|caja| &**caja).collect();
+            let sql_pg = format!("{} RETURNING id", traducir_placeholders(sql));
+            let fila = cliente.query_one(sql_pg.as_str(), &referencias[..])?;
+            Ok(fila.try_get::<usize, i64>(0)?)
+        }
+    }
+}
+
+fn lote_en(motor: &mut Motor, sql: &str) -> DbResult<()> {
+    match motor {
+        Motor::Sqlite(conexion) => Ok(conexion.execute_batch(sql)?),
+        Motor::Postgres(cliente) => Ok(cliente.batch_execute(sql)?),
+    }
+}
+
+fn consultar_en(motor: &mut Motor, sql: &str, parametros: &[Valor]) -> DbResult<Vec<Fila>> {
+    match motor {
+        Motor::Sqlite(conexion) => {
+            let mut stmt = conexion.prepare(sql)?;
+            let columnas = stmt.column_count();
+            let valores: Vec<rusqlite::types::Value> =
+                parametros.iter().map(valor_a_sqlite).collect();
+            let mut filas = stmt.query(rusqlite::params_from_iter(valores))?;
+            let mut salida = Vec::new();
+            while let Some(fila) = filas.next()? {
+                let mut valores_fila = Vec::with_capacity(columnas);
+                for indice in 0..columnas {
+                    valores_fila.push(match fila.get_ref(indice)? {
+                        rusqlite::types::ValueRef::Null => Valor::NuloTexto,
+                        rusqlite::types::ValueRef::Integer(v) => Valor::Entero(v),
+                        rusqlite::types::ValueRef::Real(v) => {
+                            return Err(DbError::Otro(format!(
+                                "columna REAL inesperada: {v}"
+                            )))
+                        }
+                        rusqlite::types::ValueRef::Text(v) => {
+                            Valor::Texto(String::from_utf8_lossy(v).into_owned())
+                        }
+                        rusqlite::types::ValueRef::Blob(v) => Valor::Bytes(v.to_vec()),
+                    });
+                }
+                salida.push(Fila {
+                    valores: valores_fila,
+                });
+            }
+            Ok(salida)
+        }
+        Motor::Postgres(cliente) => {
+            let cajas = parametros_postgres(parametros);
+            let referencias: Vec<&(dyn postgres::types::ToSql + Sync)> =
+                cajas.iter().map(|caja| &**caja).collect();
+            let sql_pg = traducir_placeholders(sql);
+            let filas = cliente.query(sql_pg.as_str(), &referencias[..])?;
+            let mut salida = Vec::with_capacity(filas.len());
+            for fila in &filas {
+                let mut valores_fila = Vec::with_capacity(fila.columns().len());
+                for (indice, columna) in fila.columns().iter().enumerate() {
+                    valores_fila.push(valor_desde_postgres(fila, indice, columna)?);
+                }
+                salida.push(Fila {
+                    valores: valores_fila,
+                });
+            }
+            Ok(salida)
+        }
+    }
+}
+
+/// Lee una columna Postgres según su tipo declarado. Solo aparecen
+/// los tipos del esquema (`BIGINT`, `TEXT`, `BOOLEAN`, `BYTEA`) y
+/// los de expresiones (`COUNT(*)` -> int8, `EXISTS`/`IS NOT NULL`
+/// -> bool); cualquier otro es un error claro, no un silencio.
+fn valor_desde_postgres(
+    fila: &postgres::Row,
+    indice: usize,
+    columna: &postgres::Column,
+) -> DbResult<Valor> {
+    use postgres::types::Type;
+    let tipo = columna.type_();
+    if *tipo == Type::BOOL {
+        Ok(match fila.try_get::<usize, Option<bool>>(indice)? {
+            Some(v) => Valor::Booleano(v),
+            None => Valor::NuloEntero,
+        })
+    } else if *tipo == Type::INT8 {
+        Ok(match fila.try_get::<usize, Option<i64>>(indice)? {
+            Some(v) => Valor::Entero(v),
+            None => Valor::NuloEntero,
+        })
+    } else if *tipo == Type::INT4 {
+        Ok(match fila.try_get::<usize, Option<i32>>(indice)? {
+            Some(v) => Valor::Entero(v as i64),
+            None => Valor::NuloEntero,
+        })
+    } else if *tipo == Type::INT2 {
+        Ok(match fila.try_get::<usize, Option<i16>>(indice)? {
+            Some(v) => Valor::Entero(v as i64),
+            None => Valor::NuloEntero,
+        })
+    } else if *tipo == Type::TEXT || *tipo == Type::VARCHAR || *tipo == Type::BPCHAR {
+        Ok(match fila.try_get::<usize, Option<String>>(indice)? {
+            Some(v) => Valor::Texto(v),
+            None => Valor::NuloTexto,
+        })
+    } else if *tipo == Type::BYTEA {
+        Ok(match fila.try_get::<usize, Option<Vec<u8>>>(indice)? {
+            Some(v) => Valor::Bytes(v),
+            None => Valor::NuloBytes,
+        })
+    } else {
+        Err(DbError::Otro(format!(
+            "tipo Postgres no soportado en la columna {}: {tipo:?}",
+            columna.name()
+        )))
+    }
+}
+
+/// Quita de la connection string los parámetros que el crate
+/// `postgres` no entiende y Neon a veces añade (`channel_binding`,
+/// `options` con el endpoint para SNI). Sin ellos Neon acepta la
+/// conexión igual: el host ya va en la URL y `sslmode=require` se
+/// conserva tal cual. No toca usuario/contraseña/host ni el resto
+/// de parámetros.
+fn limpiar_url_postgres(url: &str) -> String {
+    let Some((base, consulta)) = url.split_once('?') else {
+        return url.to_owned();
+    };
+    let conservados: Vec<&str> = consulta
+        .split('&')
+        .filter(|parametro| {
+            let clave = parametro.split('=').next().unwrap_or("");
+            clave != "channel_binding" && clave != "options"
+        })
+        .collect();
+    if conservados.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", conservados.join("&"))
+    }
+}
+
+fn conectar_postgres(url: &str) -> Result<postgres::Client, String> {
+    let mut config: postgres::Config = limpiar_url_postgres(url)
+        .parse()
+        .map_err(|e: postgres::Error| format!("DATABASE_URL no válida: {e}"))?;
+    config.connect_timeout(Duration::from_secs(5));
+    let tls = native_tls::TlsConnector::builder()
+        .build()
+        .map_err(|e| format!("no se pudo preparar TLS para Postgres: {e}"))?;
+    config
+        .connect(postgres_native_tls::MakeTlsConnector::new(tls))
+        .map_err(|e| format!("no se pudo conectar a Postgres: {e}"))
+}
+
+/// Al arrancar, Neon puede estar despertando (compute dormido por
+/// inactividad): se reintenta con backoff acotado (8 intentos,
+/// esperas de 1, 2, 4 y 5 s) en vez de colgar o fallar a la primera.
+fn conectar_postgres_con_reintentos(url: &str) -> Result<postgres::Client, String> {
+    let mut espera = Duration::from_secs(1);
+    let mut ultimo_error = String::new();
+    for intento in 1..=8 {
+        match conectar_postgres(url) {
+            Ok(cliente) => return Ok(cliente),
+            Err(error) => {
+                ultimo_error = error;
+                if intento < 8 {
+                    eprintln!(
+                        "postgres: intento {intento} falló ({ultimo_error});                          reintentando en {} s",
+                        espera.as_secs()
+                    );
+                    std::thread::sleep(espera);
+                    espera = (espera * 2).min(Duration::from_secs(5));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Postgres no respondió tras 8 intentos: {ultimo_error}"
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -310,13 +1039,206 @@ pub struct Amistad {
 
 /// Columnas de una tabla según `PRAGMA table_info`; vacío si no existe.
 /// `tabla` siempre es un literal interno, nunca entrada del usuario.
-fn columnas_tabla(db: &Connection, tabla: &str) -> DbResult<Vec<String>> {
-    let mut stmt = db.prepare(&format!("PRAGMA table_info({tabla})"))?;
-    let filas = stmt.query_map([], |row| row.get::<_, String>(1))?;
-    filas.collect()
+/// Columnas de una tabla según `PRAGMA table_info`; vacío si no existe.
+/// Solo SQLite: en Postgres el esquema se crea completo de una vez
+/// (ver `crear_esquema_postgres`). `tabla` siempre es un literal
+/// interno, nunca entrada del usuario.
+fn columnas_tabla(db: &Conexion, tabla: &str) -> DbResult<Vec<String>> {
+    let filas = db.consultar(&format!("PRAGMA table_info({tabla})"), &[])?;
+    filas.iter().map(|fila| fila.get::<String>(1)).collect()
 }
 
-pub fn crear_esquema(db: &Connection) -> DbResult<()> {
+/// Crea/actualiza el esquema del motor que toque. Idempotente: se
+/// llama en cada arranque. En Postgres además siembra nada: el admin
+/// de entorno lo asegura `main.rs` después, igual que en SQLite.
+pub fn crear_esquema(db: &Conexion) -> DbResult<()> {
+    if db.es_postgres() {
+        return crear_esquema_postgres(db);
+    }
+    crear_esquema_sqlite(db)
+}
+
+/// Esquema Postgres completo. Es el mismo modelo que el de SQLite con
+/// los tipos de Postgres: ids `BIGINT ... AS IDENTITY` (los parámetros
+/// de la capa viajan como `i64`), booleanos `BOOLEAN`, foto de perfil
+/// y blobs `BYTEA`. Todo `IF NOT EXISTS` y columnas aditivas con
+/// `ADD COLUMN IF NOT EXISTS`, para que arrancar contra una BD ya en
+/// uso no pierda nada. Las migraciones versionadas de
+/// `servidor/migraciones/` (Flyway) reflejan este mismo esquema: si
+/// cambias una tabla aquí, añade su migración allí (y al revés).
+fn crear_esquema_postgres(db: &Conexion) -> DbResult<()> {
+    db.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS usuarios (
+            id             BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            nombre         TEXT NOT NULL UNIQUE,
+            clave_hash     TEXT NOT NULL,
+            codigo_publico TEXT,
+            estado         TEXT NOT NULL DEFAULT 'pendiente',
+            es_admin       BOOLEAN NOT NULL DEFAULT FALSE,
+            clave_publica  TEXT,
+            foto_perfil    BYTEA,
+            creado_en      TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sesiones (
+            token      TEXT PRIMARY KEY,
+            usuario_id BIGINT NOT NULL REFERENCES usuarios(id),
+            creado_en  TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS salas (
+            id         BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            nombre     TEXT NOT NULL,
+            codigo     TEXT NOT NULL UNIQUE,
+            creado_por BIGINT NOT NULL REFERENCES usuarios(id),
+            creado_en  TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sala_miembros (
+            sala_id    BIGINT NOT NULL REFERENCES salas(id),
+            usuario_id BIGINT NOT NULL REFERENCES usuarios(id),
+            PRIMARY KEY (sala_id, usuario_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS invitaciones_registro (
+            id         BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            codigo     TEXT NOT NULL UNIQUE,
+            creada_por BIGINT NOT NULL REFERENCES usuarios(id),
+            usado_por  BIGINT REFERENCES usuarios(id),
+            creado_en  TEXT NOT NULL,
+            usado_en   TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS amistades (
+            id              BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            solicitante_id  BIGINT NOT NULL REFERENCES usuarios(id),
+            destinatario_id BIGINT NOT NULL REFERENCES usuarios(id),
+            estado          TEXT NOT NULL DEFAULT 'pendiente',
+            creado_en       TEXT NOT NULL,
+            UNIQUE (solicitante_id, destinatario_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS archivos (
+            id           BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            autor_id     BIGINT NOT NULL REFERENCES usuarios(id),
+            sala_id      BIGINT REFERENCES salas(id),
+            dm_para      BIGINT REFERENCES usuarios(id),
+            nombre_disco TEXT NOT NULL UNIQUE,
+            tamano       BIGINT NOT NULL,
+            creado_en    TEXT NOT NULL,
+            datos        BYTEA
+        );
+
+        CREATE TABLE IF NOT EXISTS mensajes (
+            id         BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            sala_id    BIGINT REFERENCES salas(id),
+            dm_para    BIGINT REFERENCES usuarios(id),
+            autor_id   BIGINT NOT NULL REFERENCES usuarios(id),
+            tipo       TEXT NOT NULL,
+            archivo_id BIGINT REFERENCES archivos(id),
+            creado_en  TEXT NOT NULL,
+            expira_en  TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS copias_mensaje (
+            mensaje_id      BIGINT NOT NULL REFERENCES mensajes(id) ON DELETE CASCADE,
+            destinatario_id BIGINT NOT NULL REFERENCES usuarios(id),
+            iv              TEXT NOT NULL,
+            ciphertext      TEXT NOT NULL,
+            entregado_en    TEXT,
+            leido_en        TEXT,
+            PRIMARY KEY (mensaje_id, destinatario_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS permisos_descarga (
+            usuario_id     BIGINT NOT NULL REFERENCES usuarios(id),
+            conversacion   TEXT NOT NULL,
+            permitir       BOOLEAN NOT NULL DEFAULT FALSE,
+            actualizado_en TEXT NOT NULL,
+            PRIMARY KEY (usuario_id, conversacion)
+        );
+
+        CREATE TABLE IF NOT EXISTS eventos (
+            id         BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            sala_id    BIGINT REFERENCES salas(id),
+            dm_para    BIGINT REFERENCES usuarios(id),
+            fecha_hora TEXT NOT NULL,
+            creado_por BIGINT NOT NULL REFERENCES usuarios(id),
+            creado_en  TEXT NOT NULL,
+            avisado    BOOLEAN NOT NULL DEFAULT FALSE
+        );
+
+        CREATE TABLE IF NOT EXISTS copias_evento (
+            evento_id       BIGINT NOT NULL REFERENCES eventos(id) ON DELETE CASCADE,
+            destinatario_id BIGINT NOT NULL REFERENCES usuarios(id),
+            iv              TEXT NOT NULL,
+            ciphertext      TEXT NOT NULL,
+            PRIMARY KEY (evento_id, destinatario_id)
+        );
+
+        -- Columnas aditivas por si la BD viene de un esquema anterior
+        -- (p. ej. creada por una migración vieja): nacen en NULL o con
+        -- su defecto y nadie pierde datos.
+        ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS codigo_publico TEXT;
+        ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS estado TEXT NOT NULL DEFAULT 'pendiente';
+        ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS es_admin BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS clave_publica TEXT;
+        ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS foto_perfil BYTEA;
+        ALTER TABLE archivos ADD COLUMN IF NOT EXISTS datos BYTEA;
+        ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS expira_en TEXT;
+        ALTER TABLE copias_mensaje ADD COLUMN IF NOT EXISTS entregado_en TEXT;
+        ALTER TABLE copias_mensaje ADD COLUMN IF NOT EXISTS leido_en TEXT;
+        ALTER TABLE eventos ADD COLUMN IF NOT EXISTS avisado BOOLEAN NOT NULL DEFAULT FALSE;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_codigo_publico
+            ON usuarios(codigo_publico);
+        CREATE INDEX IF NOT EXISTS idx_sesiones_usuario ON sesiones(usuario_id);
+        CREATE INDEX IF NOT EXISTS idx_miembros_usuario ON sala_miembros(usuario_id);
+        CREATE INDEX IF NOT EXISTS idx_amistades_solicitante
+            ON amistades(solicitante_id, estado);
+        CREATE INDEX IF NOT EXISTS idx_amistades_destinatario
+            ON amistades(destinatario_id, estado);
+        CREATE INDEX IF NOT EXISTS idx_mensajes_sala ON mensajes(sala_id, id);
+        CREATE INDEX IF NOT EXISTS idx_mensajes_dm
+            ON mensajes(autor_id, dm_para, id);
+        CREATE INDEX IF NOT EXISTS idx_mensajes_expira_en
+            ON mensajes(expira_en);
+        CREATE INDEX IF NOT EXISTS idx_copias_mensaje_destinatario
+            ON copias_mensaje(destinatario_id);
+        CREATE INDEX IF NOT EXISTS idx_eventos_sala ON eventos(sala_id, fecha_hora);
+        CREATE INDEX IF NOT EXISTS idx_copias_evento_destinatario
+            ON copias_evento(destinatario_id);
+        ",
+    )?;
+    rellenar_codigos_publicos(db)
+}
+
+/// `codigo_publico` único para cada usuario que no tenga (BD recién
+/// migrada o tocada a mano). En el flujo normal todos nacen con él.
+fn rellenar_codigos_publicos(db: &Conexion) -> DbResult<()> {
+    let sin_codigo: Vec<i64> = {
+        let filas = db.consultar(
+            "SELECT id FROM usuarios
+              WHERE codigo_publico IS NULL OR codigo_publico = ''",
+            &[],
+        )?;
+        filas
+            .iter()
+            .map(|fila| fila.get::<i64>(0))
+            .collect::<DbResult<Vec<i64>>>()?
+    };
+    for usuario_id in sin_codigo {
+        let codigo = generar_codigo_publico_unico(db)?;
+        db.execute(
+            "UPDATE usuarios SET codigo_publico = ?1 WHERE id = ?2",
+            params![codigo, usuario_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn crear_esquema_sqlite(db: &Conexion) -> DbResult<()> {
     db.execute_batch(
         "
         PRAGMA journal_mode = WAL;
@@ -396,21 +1318,7 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
     )?;
 
     // codigo_publico único para cada usuario existente que no tenga.
-    let sin_codigo: Vec<i64> = {
-        let mut stmt = db.prepare(
-            "SELECT id FROM usuarios
-              WHERE codigo_publico IS NULL OR codigo_publico = ''",
-        )?;
-        let filas = stmt.query_map([], |row| row.get::<_, i64>(0))?;
-        filas.collect::<DbResult<Vec<i64>>>()?
-    };
-    for usuario_id in sin_codigo {
-        let codigo = generar_codigo_publico_unico(db)?;
-        db.execute(
-            "UPDATE usuarios SET codigo_publico = ?1 WHERE id = ?2",
-            params![codigo, usuario_id],
-        )?;
-    }
+    rellenar_codigos_publicos(db)?;
 
     // Si venimos del prototipo (columna es_admin recién creada) y ya había
     // usuarios, el primero queda admin+aprobado: alguien tiene que poder
@@ -482,7 +1390,8 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
             dm_para      INTEGER REFERENCES usuarios(id),
             nombre_disco TEXT NOT NULL UNIQUE,
             tamano       INTEGER NOT NULL,
-            creado_en    TEXT NOT NULL
+            creado_en    TEXT NOT NULL,
+            datos        BLOB
         );
 
         CREATE TABLE IF NOT EXISTS mensajes (
@@ -569,6 +1478,15 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
     // BD existente: las copias viejas quedan NULL (sin entregar/leer
     // registrados); se marcan al servir historial o abrir la
     // conversación, sin perder nada.
+    // --- Blobs en BD (v0.6.0): migración aditiva de `archivos.datos`.
+    // En SQLite el blob sigue en disco y la columna queda NULL; existe
+    // para que el esquema sea el mismo que en Postgres, donde sí
+    // guarda el blob cifrado (BYTEA).
+    let columnas_archivos = columnas_tabla(db, "archivos")?;
+    if !columnas_archivos.iter().any(|c| c == "datos") {
+        db.execute_batch("ALTER TABLE archivos ADD COLUMN datos BLOB")?;
+    }
+
     let columnas_copias = columnas_tabla(db, "copias_mensaje")?;
     if !columnas_copias.iter().any(|c| c == "entregado_en") {
         db.execute_batch(
@@ -592,43 +1510,43 @@ const COLUMNAS_USUARIO: &str =
     "id, nombre, codigo_publico, estado, es_admin, clave_publica, \
      (foto_perfil IS NOT NULL)";
 
-fn usuario_desde_fila(row: &rusqlite::Row<'_>) -> rusqlite::Result<Usuario> {
+fn usuario_desde_fila(row: &Fila) -> DbResult<Usuario> {
     Ok(Usuario {
         id: row.get(0)?,
         nombre: row.get(1)?,
         // Tras la migración siempre hay código; el defecto solo protege
         // ante una BD tocada a mano.
-        codigo_publico: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        codigo_publico: row.get::<Option<String>>(2)?.unwrap_or_default(),
         estado: row.get(3)?,
-        es_admin: row.get::<_, i64>(4)? != 0,
+        es_admin: row.get::<i64>(4)? != 0,
         clave_publica: row.get(5)?,
-        tiene_foto: row.get::<_, i64>(6)? != 0,
+        tiene_foto: row.get::<i64>(6)? != 0,
     })
 }
 
 /// ¿Ya hay un usuario con ese nombre? (sin distinguir mayúsculas)
-pub fn nombre_en_uso(db: &Connection, nombre: &str) -> DbResult<bool> {
+pub fn nombre_en_uso(db: &Conexion, nombre: &str) -> DbResult<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM usuarios WHERE LOWER(nombre) = LOWER(?1))",
         params![nombre],
-        |row| row.get::<_, bool>(0),
+        |row| row.get::<bool>(0),
     )
 }
 
-pub fn contar_usuarios(db: &Connection) -> DbResult<i64> {
-    db.query_row("SELECT COUNT(*) FROM usuarios", [], |row| row.get(0))
+pub fn contar_usuarios(db: &Conexion) -> DbResult<i64> {
+    db.query_row("SELECT COUNT(*) FROM usuarios", params![], |row| row.get(0))
 }
 
-pub fn codigo_publico_en_uso(db: &Connection, codigo: &str) -> DbResult<bool> {
+pub fn codigo_publico_en_uso(db: &Conexion, codigo: &str) -> DbResult<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM usuarios WHERE codigo_publico = ?1)",
         params![codigo],
-        |row| row.get::<_, bool>(0),
+        |row| row.get::<bool>(0),
     )
 }
 
 /// Genera un `codigo_publico` tipo `CF-7K2QX9` que no esté en uso.
-pub fn generar_codigo_publico_unico(db: &Connection) -> DbResult<String> {
+pub fn generar_codigo_publico_unico(db: &Conexion) -> DbResult<String> {
     loop {
         let codigo = format!("CF-{}", generar_codigo_aleatorio(6));
         if !codigo_publico_en_uso(db, &codigo)? {
@@ -638,14 +1556,14 @@ pub fn generar_codigo_publico_unico(db: &Connection) -> DbResult<String> {
 }
 
 pub fn crear_usuario(
-    db: &Connection,
+    db: &Conexion,
     nombre: &str,
     clave_hash: &str,
     codigo_publico: &str,
     estado: &str,
     es_admin: bool,
 ) -> DbResult<Usuario> {
-    db.execute(
+    let id = db.insertar(
         "INSERT INTO usuarios
              (nombre, clave_hash, codigo_publico, estado, es_admin, creado_en)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -654,18 +1572,18 @@ pub fn crear_usuario(
             clave_hash,
             codigo_publico,
             estado,
-            es_admin as i64,
+            es_admin,
             ahora_iso()
         ],
     )?;
-    let usuario = usuario_por_id(db, db.last_insert_rowid())?;
+    let usuario = usuario_por_id(db, id)?;
     Ok(usuario.expect("usuario recién creado"))
 }
 
 /// Usuario y hash de su clave, para verificar el login.
 /// Busca sin distinguir mayúsculas.
 pub fn buscar_credenciales(
-    db: &Connection,
+    db: &Conexion,
     nombre: &str,
 ) -> DbResult<Option<(Usuario, String)>> {
     db.query_row(
@@ -674,12 +1592,12 @@ pub fn buscar_credenciales(
              WHERE LOWER(nombre) = LOWER(?1)"
         ),
         params![nombre],
-        |row| Ok((usuario_desde_fila(row)?, row.get::<_, String>(7)?)),
+        |row| Ok((usuario_desde_fila(row)?, row.get::<String>(7)?)),
     )
     .optional()
 }
 
-pub fn usuario_por_id(db: &Connection, usuario_id: i64) -> DbResult<Option<Usuario>> {
+pub fn usuario_por_id(db: &Conexion, usuario_id: i64) -> DbResult<Option<Usuario>> {
     db.query_row(
         &format!("SELECT {COLUMNAS_USUARIO} FROM usuarios WHERE id = ?1"),
         params![usuario_id],
@@ -692,7 +1610,7 @@ pub fn usuario_por_id(db: &Connection, usuario_id: i64) -> DbResult<Option<Usuar
 /// código se genera en mayúsculas, pero el usuario puede teclearlo en
 /// minúsculas al compartirlo).
 pub fn usuario_por_codigo_publico(
-    db: &Connection,
+    db: &Conexion,
     codigo: &str,
 ) -> DbResult<Option<Usuario>> {
     db.query_row(
@@ -707,17 +1625,17 @@ pub fn usuario_por_codigo_publico(
 }
 
 /// Todos los usuarios (panel del admin), en orden de registro.
-pub fn listar_usuarios(db: &Connection) -> DbResult<Vec<Usuario>> {
+pub fn listar_usuarios(db: &Conexion) -> DbResult<Vec<Usuario>> {
     let mut stmt = db.prepare(&format!(
         "SELECT {COLUMNAS_USUARIO} FROM usuarios ORDER BY id ASC"
     ))?;
-    let filas = stmt.query_map([], usuario_desde_fila)?;
+    let filas = stmt.query_map(params![], usuario_desde_fila)?;
     filas.collect()
 }
 
 /// Cambia el estado y devuelve el usuario actualizado (`None` si no existe).
 pub fn actualizar_estado(
-    db: &Connection,
+    db: &Conexion,
     usuario_id: i64,
     estado: &str,
 ) -> DbResult<Option<Usuario>> {
@@ -732,7 +1650,7 @@ pub fn actualizar_estado(
 }
 
 pub fn actualizar_clave_publica(
-    db: &Connection,
+    db: &Conexion,
     usuario_id: i64,
     clave_publica: &str,
 ) -> DbResult<Option<Usuario>> {
@@ -749,7 +1667,7 @@ pub fn actualizar_clave_publica(
 /// Guarda (o reemplaza) la foto de perfil: JPEG ya reducido por el
 /// cliente. `main.rs` valida tamaño y cabecera JPEG antes de llamar.
 pub fn guardar_foto_perfil(
-    db: &Connection,
+    db: &Conexion,
     usuario_id: i64,
     foto_jpeg: &[u8],
 ) -> DbResult<Option<Usuario>> {
@@ -764,7 +1682,7 @@ pub fn guardar_foto_perfil(
 }
 
 /// Quita la foto de perfil (vuelve al avatar de iniciales).
-pub fn borrar_foto_perfil(db: &Connection, usuario_id: i64) -> DbResult<Option<Usuario>> {
+pub fn borrar_foto_perfil(db: &Conexion, usuario_id: i64) -> DbResult<Option<Usuario>> {
     let cambios = db.execute(
         "UPDATE usuarios SET foto_perfil = NULL WHERE id = ?1",
         params![usuario_id],
@@ -777,12 +1695,12 @@ pub fn borrar_foto_perfil(db: &Connection, usuario_id: i64) -> DbResult<Option<U
 
 /// Bytes JPEG de la foto de perfil, si tiene. La autorización (uno mismo
 /// o amigo aceptado) la comprueba `main.rs` antes de servirla.
-pub fn obtener_foto_perfil(db: &Connection, usuario_id: i64) -> DbResult<Option<Vec<u8>>> {
+pub fn obtener_foto_perfil(db: &Conexion, usuario_id: i64) -> DbResult<Option<Vec<u8>>> {
     let foto: Option<Option<Vec<u8>>> = db
         .query_row(
             "SELECT foto_perfil FROM usuarios WHERE id = ?1",
             params![usuario_id],
-            |row| row.get::<_, Option<Vec<u8>>>(0),
+            |row| row.get::<Option<Vec<u8>>>(0),
         )
         .optional()?;
     Ok(foto.flatten())
@@ -790,9 +1708,9 @@ pub fn obtener_foto_perfil(db: &Connection, usuario_id: i64) -> DbResult<Option<
 
 /// Promueve a admin+aprobado al usuario con ese nombre (sin distinguir
 /// mayúsculas). Para el arranque con `ADMIN_USUARIO`. Devuelve si existía.
-pub fn promover_admin_por_nombre(db: &Connection, nombre: &str) -> DbResult<bool> {
+pub fn promover_admin_por_nombre(db: &Conexion, nombre: &str) -> DbResult<bool> {
     let cambios = db.execute(
-        "UPDATE usuarios SET es_admin = 1, estado = 'aprobado'
+        "UPDATE usuarios SET es_admin = TRUE, estado = 'aprobado'
           WHERE LOWER(nombre) = LOWER(?1)",
         params![nombre],
     )?;
@@ -806,13 +1724,13 @@ pub fn promover_admin_por_nombre(db: &Connection, nombre: &str) -> DbResult<bool
 /// disco efímero de Render sin tener que registrarla a mano.
 /// Devuelve `true` si lo creó, `false` si ya existía.
 pub fn asegurar_admin_env(
-    db: &Connection,
+    db: &Conexion,
     nombre: &str,
     clave_hash: &str,
 ) -> DbResult<bool> {
     let cambios = db.execute(
         "UPDATE usuarios
-            SET clave_hash = ?1, es_admin = 1, estado = 'aprobado'
+            SET clave_hash = ?1, es_admin = TRUE, estado = 'aprobado'
           WHERE LOWER(nombre) = LOWER(?2)",
         params![clave_hash, nombre],
     )?;
@@ -824,7 +1742,7 @@ pub fn asegurar_admin_env(
     Ok(true)
 }
 
-pub fn crear_sesion(db: &Connection, usuario_id: i64, token: &str) -> DbResult<()> {
+pub fn crear_sesion(db: &Conexion, usuario_id: i64, token: &str) -> DbResult<()> {
     db.execute(
         "INSERT INTO sesiones (token, usuario_id, creado_en) VALUES (?1, ?2, ?3)",
         params![token, usuario_id, ahora_iso()],
@@ -834,7 +1752,7 @@ pub fn crear_sesion(db: &Connection, usuario_id: i64, token: &str) -> DbResult<(
 
 /// Borra todas las sesiones de un usuario (al desactivarlo/rechazarlo:
 /// sus tokens dejan de valer al instante).
-pub fn borrar_sesiones_de_usuario(db: &Connection, usuario_id: i64) -> DbResult<()> {
+pub fn borrar_sesiones_de_usuario(db: &Conexion, usuario_id: i64) -> DbResult<()> {
     db.execute(
         "DELETE FROM sesiones WHERE usuario_id = ?1",
         params![usuario_id],
@@ -842,7 +1760,7 @@ pub fn borrar_sesiones_de_usuario(db: &Connection, usuario_id: i64) -> DbResult<
     Ok(())
 }
 
-pub fn usuario_por_token(db: &Connection, token: &str) -> DbResult<Option<Usuario>> {
+pub fn usuario_por_token(db: &Conexion, token: &str) -> DbResult<Option<Usuario>> {
     db.query_row(
         "SELECT u.id, u.nombre, u.codigo_publico, u.estado, u.es_admin,
                 u.clave_publica, (u.foto_perfil IS NOT NULL)
@@ -860,26 +1778,26 @@ pub fn usuario_por_token(db: &Connection, token: &str) -> DbResult<Option<Usuari
 // ---------------------------------------------------------------------------
 
 /// ¿Existe ya ese código de invitación (usado o no)? Para generar únicos.
-pub fn invitacion_codigo_existe(db: &Connection, codigo: &str) -> DbResult<bool> {
+pub fn invitacion_codigo_existe(db: &Conexion, codigo: &str) -> DbResult<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM invitaciones_registro WHERE codigo = ?1)",
         params![codigo],
-        |row| row.get::<_, bool>(0),
+        |row| row.get::<bool>(0),
     )
 }
 
 /// ¿El código existe y aún no se ha usado?
-pub fn invitacion_disponible(db: &Connection, codigo: &str) -> DbResult<bool> {
+pub fn invitacion_disponible(db: &Conexion, codigo: &str) -> DbResult<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM invitaciones_registro
                         WHERE codigo = ?1 AND usado_por IS NULL)",
         params![codigo],
-        |row| row.get::<_, bool>(0),
+        |row| row.get::<bool>(0),
     )
 }
 
 pub fn crear_invitacion(
-    db: &Connection,
+    db: &Conexion,
     codigo: &str,
     creada_por: i64,
 ) -> DbResult<()> {
@@ -894,7 +1812,7 @@ pub fn crear_invitacion(
 /// Marca la invitación como usada por ese usuario. Solo tiene efecto si
 /// seguía sin usar; devuelve si la marcó (un solo uso de verdad).
 pub fn marcar_invitacion_usada(
-    db: &Connection,
+    db: &Conexion,
     codigo: &str,
     usado_por: i64,
 ) -> DbResult<bool> {
@@ -910,7 +1828,7 @@ pub fn marcar_invitacion_usada(
 // Amistades
 // ---------------------------------------------------------------------------
 
-fn amistad_desde_fila(row: &rusqlite::Row<'_>) -> rusqlite::Result<Amistad> {
+fn amistad_desde_fila(row: &Fila) -> DbResult<Amistad> {
     Ok(Amistad {
         id: row.get(0)?,
         solicitante_id: row.get(1)?,
@@ -925,7 +1843,7 @@ const SELECT_AMISTAD: &str =
 /// Relación entre dos usuarios en cualquier dirección, si la hay.
 /// Como máximo hay una fila por pareja: la lógica de `main.rs` lo
 /// garantiza comprobando ambas direcciones antes de insertar.
-pub fn amistad_entre(db: &Connection, a: i64, b: i64) -> DbResult<Option<Amistad>> {
+pub fn amistad_entre(db: &Conexion, a: i64, b: i64) -> DbResult<Option<Amistad>> {
     db.query_row(
         &format!(
             "{SELECT_AMISTAD}
@@ -938,7 +1856,7 @@ pub fn amistad_entre(db: &Connection, a: i64, b: i64) -> DbResult<Option<Amistad
     .optional()
 }
 
-pub fn son_amigos(db: &Connection, a: i64, b: i64) -> DbResult<bool> {
+pub fn son_amigos(db: &Conexion, a: i64, b: i64) -> DbResult<bool> {
     if a == b {
         return Ok(false);
     }
@@ -948,24 +1866,23 @@ pub fn son_amigos(db: &Connection, a: i64, b: i64) -> DbResult<bool> {
                           AND ((solicitante_id = ?1 AND destinatario_id = ?2)
                             OR (solicitante_id = ?2 AND destinatario_id = ?1)))",
         params![a, b],
-        |row| row.get::<_, bool>(0),
+        |row| row.get::<bool>(0),
     )
 }
 
 pub fn crear_solicitud_amistad(
-    db: &Connection,
+    db: &Conexion,
     solicitante_id: i64,
     destinatario_id: i64,
 ) -> DbResult<i64> {
-    db.execute(
+    db.insertar(
         "INSERT INTO amistades (solicitante_id, destinatario_id, estado, creado_en)
          VALUES (?1, ?2, 'pendiente', ?3)",
         params![solicitante_id, destinatario_id, ahora_iso()],
-    )?;
-    Ok(db.last_insert_rowid())
+    )
 }
 
-pub fn solicitud_por_id(db: &Connection, solicitud_id: i64) -> DbResult<Option<Amistad>> {
+pub fn solicitud_por_id(db: &Conexion, solicitud_id: i64) -> DbResult<Option<Amistad>> {
     db.query_row(
         &format!("{SELECT_AMISTAD} WHERE id = ?1"),
         params![solicitud_id],
@@ -974,7 +1891,7 @@ pub fn solicitud_por_id(db: &Connection, solicitud_id: i64) -> DbResult<Option<A
     .optional()
 }
 
-pub fn aceptar_solicitud(db: &Connection, solicitud_id: i64) -> DbResult<()> {
+pub fn aceptar_solicitud(db: &Conexion, solicitud_id: i64) -> DbResult<()> {
     db.execute(
         "UPDATE amistades SET estado = 'aceptada' WHERE id = ?1",
         params![solicitud_id],
@@ -982,14 +1899,14 @@ pub fn aceptar_solicitud(db: &Connection, solicitud_id: i64) -> DbResult<()> {
     Ok(())
 }
 
-pub fn borrar_solicitud(db: &Connection, solicitud_id: i64) -> DbResult<()> {
+pub fn borrar_solicitud(db: &Conexion, solicitud_id: i64) -> DbResult<()> {
     db.execute("DELETE FROM amistades WHERE id = ?1", params![solicitud_id])?;
     Ok(())
 }
 
 /// Borra la relación entre dos usuarios (amistad o solicitud pendiente).
 /// Devuelve si había algo que borrar.
-pub fn borrar_amistad_entre(db: &Connection, a: i64, b: i64) -> DbResult<bool> {
+pub fn borrar_amistad_entre(db: &Conexion, a: i64, b: i64) -> DbResult<bool> {
     let cambios = db.execute(
         "DELETE FROM amistades
           WHERE (solicitante_id = ?1 AND destinatario_id = ?2)
@@ -1000,7 +1917,7 @@ pub fn borrar_amistad_entre(db: &Connection, a: i64, b: i64) -> DbResult<bool> {
 }
 
 /// Amigos aceptados de un usuario (con su clave pública, para cifrarles).
-pub fn amigos_de(db: &Connection, usuario_id: i64) -> DbResult<Vec<Usuario>> {
+pub fn amigos_de(db: &Conexion, usuario_id: i64) -> DbResult<Vec<Usuario>> {
     let mut stmt = db.prepare(
         "SELECT u.id, u.nombre, u.codigo_publico, u.estado, u.es_admin,
                 u.clave_publica, (u.foto_perfil IS NOT NULL)
@@ -1018,7 +1935,7 @@ pub fn amigos_de(db: &Connection, usuario_id: i64) -> DbResult<Vec<Usuario>> {
 }
 
 /// Ids de los amigos aceptados (presencia: solo ellos ven si estás en línea).
-pub fn ids_amigos(db: &Connection, usuario_id: i64) -> DbResult<Vec<i64>> {
+pub fn ids_amigos(db: &Conexion, usuario_id: i64) -> DbResult<Vec<i64>> {
     let mut stmt = db.prepare(
         "SELECT CASE WHEN solicitante_id = ?1 THEN destinatario_id
                      ELSE solicitante_id END
@@ -1026,12 +1943,12 @@ pub fn ids_amigos(db: &Connection, usuario_id: i64) -> DbResult<Vec<i64>> {
           WHERE estado = 'aceptada'
             AND (solicitante_id = ?1 OR destinatario_id = ?1)",
     )?;
-    let filas = stmt.query_map(params![usuario_id], |row| row.get::<_, i64>(0))?;
+    let filas = stmt.query_map(params![usuario_id], |row| row.get::<i64>(0))?;
     filas.collect()
 }
 
 fn solicitudes_con_usuario(
-    db: &Connection,
+    db: &Conexion,
     usuario_id: i64,
     recibidas: bool,
 ) -> DbResult<Vec<SolicitudConUsuario>> {
@@ -1059,11 +1976,11 @@ fn solicitudes_con_usuario(
             usuario: Usuario {
                 id: row.get(1)?,
                 nombre: row.get(2)?,
-                codigo_publico: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                codigo_publico: row.get::<Option<String>>(3)?.unwrap_or_default(),
                 estado: row.get(4)?,
-                es_admin: row.get::<_, i64>(5)? != 0,
+                es_admin: row.get::<i64>(5)? != 0,
                 clave_publica: row.get(6)?,
-                tiene_foto: row.get::<_, i64>(7)? != 0,
+                tiene_foto: row.get::<i64>(7)? != 0,
             },
         })
     })?;
@@ -1072,7 +1989,7 @@ fn solicitudes_con_usuario(
 
 /// Solicitudes pendientes que le han llegado a un usuario.
 pub fn solicitudes_recibidas(
-    db: &Connection,
+    db: &Conexion,
     usuario_id: i64,
 ) -> DbResult<Vec<SolicitudConUsuario>> {
     solicitudes_con_usuario(db, usuario_id, true)
@@ -1080,7 +1997,7 @@ pub fn solicitudes_recibidas(
 
 /// Solicitudes pendientes que un usuario ha enviado.
 pub fn solicitudes_enviadas(
-    db: &Connection,
+    db: &Conexion,
     usuario_id: i64,
 ) -> DbResult<Vec<SolicitudConUsuario>> {
     solicitudes_con_usuario(db, usuario_id, false)
@@ -1090,29 +2007,29 @@ pub fn solicitudes_enviadas(
 // Salas y miembros
 // ---------------------------------------------------------------------------
 
-pub fn codigo_sala_en_uso(db: &Connection, codigo: &str) -> DbResult<bool> {
+pub fn codigo_sala_en_uso(db: &Conexion, codigo: &str) -> DbResult<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM salas WHERE codigo = ?1)",
         params![codigo],
-        |row| row.get::<_, bool>(0),
+        |row| row.get::<bool>(0),
     )
 }
 
 /// Crea la sala y deja al creador como miembro.
 pub fn crear_sala(
-    db: &Connection,
+    db: &Conexion,
     nombre: &str,
     codigo: &str,
     creado_por: i64,
 ) -> DbResult<Sala> {
     let tx = db.unchecked_transaction()?;
-    tx.execute(
+    let id = tx.insertar(
         "INSERT INTO salas (nombre, codigo, creado_por, creado_en)
          VALUES (?1, ?2, ?3, ?4)",
         params![nombre, codigo, creado_por, ahora_iso()],
     )?;
     let sala = Sala {
-        id: tx.last_insert_rowid(),
+        id,
         nombre: nombre.to_owned(),
         codigo: codigo.to_owned(),
     };
@@ -1121,7 +2038,7 @@ pub fn crear_sala(
     Ok(sala)
 }
 
-pub fn sala_por_codigo(db: &Connection, codigo: &str) -> DbResult<Option<Sala>> {
+pub fn sala_por_codigo(db: &Conexion, codigo: &str) -> DbResult<Option<Sala>> {
     db.query_row(
         "SELECT id, nombre, codigo FROM salas WHERE codigo = ?1",
         params![codigo],
@@ -1136,27 +2053,27 @@ pub fn sala_por_codigo(db: &Connection, codigo: &str) -> DbResult<Option<Sala>> 
     .optional()
 }
 
-pub fn sala_existe(db: &Connection, sala_id: i64) -> DbResult<bool> {
+pub fn sala_existe(db: &Conexion, sala_id: i64) -> DbResult<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM salas WHERE id = ?1)",
         params![sala_id],
-        |row| row.get::<_, bool>(0),
+        |row| row.get::<bool>(0),
     )
 }
 
-pub fn es_miembro(db: &Connection, sala_id: i64, usuario_id: i64) -> DbResult<bool> {
+pub fn es_miembro(db: &Conexion, sala_id: i64, usuario_id: i64) -> DbResult<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sala_miembros
                        WHERE sala_id = ?1 AND usuario_id = ?2)",
         params![sala_id, usuario_id],
-        |row| row.get::<_, bool>(0),
+        |row| row.get::<bool>(0),
     )
 }
 
 /// Añade un miembro; si ya lo era, no hace nada (unirse dos veces no es
 /// error). Comprobar-e-insertar en vez de `INSERT OR IGNORE` /
 /// `ON CONFLICT`, que difieren entre SQLite y Postgres.
-pub fn agregar_miembro(db: &Connection, sala_id: i64, usuario_id: i64) -> DbResult<()> {
+pub fn agregar_miembro(db: &Conexion, sala_id: i64, usuario_id: i64) -> DbResult<()> {
     if !es_miembro(db, sala_id, usuario_id)? {
         db.execute(
             "INSERT INTO sala_miembros (sala_id, usuario_id) VALUES (?1, ?2)",
@@ -1166,7 +2083,7 @@ pub fn agregar_miembro(db: &Connection, sala_id: i64, usuario_id: i64) -> DbResu
     Ok(())
 }
 
-pub fn salas_de_usuario(db: &Connection, usuario_id: i64) -> DbResult<Vec<Sala>> {
+pub fn salas_de_usuario(db: &Conexion, usuario_id: i64) -> DbResult<Vec<Sala>> {
     let mut stmt = db.prepare(
         "SELECT s.id, s.nombre, s.codigo FROM salas s
          JOIN sala_miembros sm ON sm.sala_id = s.id
@@ -1184,15 +2101,15 @@ pub fn salas_de_usuario(db: &Connection, usuario_id: i64) -> DbResult<Vec<Sala>>
 
 /// Ids de los miembros actuales de una sala. Es el conjunto exacto de
 /// destinatarios que debe traer el `copias` de un mensaje/evento de sala.
-pub fn miembros_ids(db: &Connection, sala_id: i64) -> DbResult<Vec<i64>> {
+pub fn miembros_ids(db: &Conexion, sala_id: i64) -> DbResult<Vec<i64>> {
     let mut stmt = db.prepare("SELECT usuario_id FROM sala_miembros WHERE sala_id = ?1")?;
-    let filas = stmt.query_map(params![sala_id], |row| row.get::<_, i64>(0))?;
+    let filas = stmt.query_map(params![sala_id], |row| row.get::<i64>(0))?;
     filas.collect()
 }
 
 /// Miembros de una sala con su `Usuario` completo (incluida la clave
 /// pública: el cliente la necesita para cifrar la copia de cada uno).
-pub fn miembros(db: &Connection, sala_id: i64) -> DbResult<Vec<Usuario>> {
+pub fn miembros(db: &Conexion, sala_id: i64) -> DbResult<Vec<Usuario>> {
     let mut stmt = db.prepare(
         "SELECT u.id, u.nombre, u.codigo_publico, u.estado, u.es_admin,
                 u.clave_publica, (u.foto_perfil IS NOT NULL)
@@ -1211,9 +2128,9 @@ pub fn miembros(db: &Connection, sala_id: i64) -> DbResult<Vec<Usuario>> {
 /// Lee un mensaje desde el punto de vista de `solicitante_id`: la fila
 /// trae la copia de ese destinatario y `dm_con` se calcula para él.
 fn mensaje_desde_fila(
-    row: &rusqlite::Row<'_>,
+    row: &Fila,
     solicitante_id: i64,
-) -> rusqlite::Result<MensajeCifrado> {
+) -> DbResult<MensajeCifrado> {
     let sala_id: Option<i64> = row.get(1)?;
     let dm_para: Option<i64> = row.get(2)?;
     let autor_id: i64 = row.get(3)?;
@@ -1285,7 +2202,7 @@ const SELECT_MENSAJE_CIFRADO: &str =
 /// es un instante UTC futuro en formato canónico; aquí solo se guarda.
 /// La expiración es por mensaje: todas las copias vencen a la vez.
 pub fn insertar_mensaje_cifrado(
-    db: &Connection,
+    db: &Conexion,
     sala_id: Option<i64>,
     dm_para: Option<i64>,
     autor_id: i64,
@@ -1295,7 +2212,7 @@ pub fn insertar_mensaje_cifrado(
     expira_en: Option<&str>,
 ) -> DbResult<MensajeCifrado> {
     let tx = db.unchecked_transaction()?;
-    tx.execute(
+    let mensaje_id = tx.insertar(
         "INSERT INTO mensajes
              (sala_id, dm_para, autor_id, tipo, archivo_id, creado_en, expira_en)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1309,7 +2226,6 @@ pub fn insertar_mensaje_cifrado(
             expira_en
         ],
     )?;
-    let mensaje_id = tx.last_insert_rowid();
     let ahora = ahora_iso();
     for copia in copias {
         // La copia del autor nace entregada y leída (es suya).
@@ -1340,7 +2256,7 @@ pub fn insertar_mensaje_cifrado(
 /// expirados —solo se usa para la vista del autor recién insertado—;
 /// para servir historial están las dos funciones siguientes, que sí.
 pub fn obtener_mensaje_para(
-    db: &Connection,
+    db: &Conexion,
     mensaje_id: i64,
     destinatario_id: i64,
 ) -> DbResult<Option<MensajeCifrado>> {
@@ -1357,7 +2273,7 @@ pub fn obtener_mensaje_para(
 /// entrada, porque nadie cifró una copia para él; y un efímero vencido
 /// no se devuelve aunque la limpieza física aún no lo haya borrado.
 pub fn mensajes_de_sala_para(
-    db: &Connection,
+    db: &Conexion,
     sala_id: i64,
     usuario_id: i64,
 ) -> DbResult<Vec<MensajeCifrado>> {
@@ -1376,7 +2292,7 @@ pub fn mensajes_de_sala_para(
 /// Historial DM entre dos usuarios para uno de ellos (solo sus copias,
 /// sin expirados, igual que en sala).
 pub fn mensajes_dm_para(
-    db: &Connection,
+    db: &Conexion,
     usuario_id: i64,
     otro_id: i64,
 ) -> DbResult<Vec<MensajeCifrado>> {
@@ -1396,7 +2312,7 @@ pub fn mensajes_dm_para(
 }
 
 /// Agregado de estado de un mensaje, o `None` si no existe.
-fn estado_de_mensaje(db: &Connection, mensaje_id: i64) -> DbResult<Option<EstadoMensaje>> {
+fn estado_de_mensaje(db: &Conexion, mensaje_id: i64) -> DbResult<Option<EstadoMensaje>> {
     db.query_row(
         "SELECT m.autor_id,
                 (SELECT COUNT(*) FROM copias_mensaje x
@@ -1430,7 +2346,7 @@ fn estado_de_mensaje(db: &Connection, mensaje_id: i64) -> DbResult<Option<Estado
 /// o descargó el historial). Devuelve el agregado para avisar al autor,
 /// o `None` si ya estaba marcada o no tiene copia ajena.
 pub fn marcar_entregado(
-    db: &Connection,
+    db: &Conexion,
     mensaje_id: i64,
     usuario_id: i64,
 ) -> DbResult<Option<EstadoMensaje>> {
@@ -1451,7 +2367,7 @@ pub fn marcar_entregado(
 /// Marca entregadas las copias de `usuario_id` de una lista de
 /// mensajes (historial servido). Devuelve agregados a avisar.
 pub fn marcar_entregados_lista(
-    db: &Connection,
+    db: &Conexion,
     usuario_id: i64,
     mensaje_ids: &[i64],
 ) -> DbResult<Vec<EstadoMensaje>> {
@@ -1469,7 +2385,7 @@ pub fn marcar_entregados_lista(
 /// o `dm_con` para DM. Devuelve agregados para avisar a cada autor.
 /// Los expirados no se marcan: ya no existen para el lector.
 pub fn marcar_leidos_conversacion(
-    db: &Connection,
+    db: &Conexion,
     usuario_id: i64,
     sala_id: Option<i64>,
     dm_con: Option<i64>,
@@ -1514,7 +2430,7 @@ pub fn marcar_leidos_conversacion(
 // Archivos cifrados (blob opaco en disco; descarga solo con autorización)
 // ---------------------------------------------------------------------------
 
-fn archivo_desde_fila(row: &rusqlite::Row<'_>) -> rusqlite::Result<Archivo> {
+fn archivo_desde_fila(row: &Fila) -> DbResult<Archivo> {
     Ok(Archivo {
         id: row.get(0)?,
         autor_id: row.get(1)?,
@@ -1526,24 +2442,48 @@ fn archivo_desde_fila(row: &rusqlite::Row<'_>) -> rusqlite::Result<Archivo> {
     })
 }
 
+/// Registra un archivo cifrado. `datos` lleva el blob cuando el
+/// motor es Postgres (persiste en `archivos.datos`, BYTEA); en
+/// SQLite viene `None` y el blob vive en disco como `nombre_disco`
+/// (que se sigue generando y guardando en ambos motores: es la
+/// clave de limpieza y no revela nada del contenido).
 pub fn insertar_archivo(
-    db: &Connection,
+    db: &Conexion,
     autor_id: i64,
     sala_id: Option<i64>,
     dm_para: Option<i64>,
     nombre_disco: &str,
     tamano: i64,
+    datos: Option<&[u8]>,
 ) -> DbResult<Archivo> {
-    db.execute(
-        "INSERT INTO archivos (autor_id, sala_id, dm_para, nombre_disco, tamano, creado_en)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![autor_id, sala_id, dm_para, nombre_disco, tamano, ahora_iso()],
+    let id = db.insertar(
+        "INSERT INTO archivos
+             (autor_id, sala_id, dm_para, nombre_disco, tamano, creado_en, datos)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![autor_id, sala_id, dm_para, nombre_disco, tamano, ahora_iso(), datos],
     )?;
-    let archivo = obtener_archivo(db, db.last_insert_rowid())?;
+    let archivo = obtener_archivo(db, id)?;
     Ok(archivo.expect("archivo recién insertado"))
 }
 
-pub fn obtener_archivo(db: &Connection, archivo_id: i64) -> DbResult<Option<Archivo>> {
+/// Blob cifrado guardado en BD (solo Postgres), si lo hay. La
+/// autorización la comprueba `main.rs` antes de servirlo; si viene
+/// `None`, el blob está en disco (`nombre_disco`).
+pub fn obtener_datos_archivo(
+    db: &Conexion,
+    archivo_id: i64,
+) -> DbResult<Option<Vec<u8>>> {
+    let datos: Option<Option<Vec<u8>>> = db
+        .query_row(
+            "SELECT datos FROM archivos WHERE id = ?1",
+            params![archivo_id],
+            |row| row.get::<Option<Vec<u8>>>(0),
+        )
+        .optional()?;
+    Ok(datos.flatten())
+}
+
+pub fn obtener_archivo(db: &Conexion, archivo_id: i64) -> DbResult<Option<Archivo>> {
     db.query_row(
         "SELECT id, autor_id, sala_id, dm_para, nombre_disco, tamano, creado_en
            FROM archivos WHERE id = ?1",
@@ -1559,7 +2499,7 @@ pub fn obtener_archivo(db: &Connection, archivo_id: i64) -> DbResult<Option<Arch
 /// física aún no haya borrado el blob. Ser miembro de la sala NO
 /// basta: quien entró después no recibió copia (ni la clave del archivo).
 pub fn usuario_puede_descargar(
-    db: &Connection,
+    db: &Conexion,
     archivo_id: i64,
     usuario_id: i64,
 ) -> DbResult<bool> {
@@ -1574,13 +2514,13 @@ pub fn usuario_puede_descargar(
                                 WHERE c.mensaje_id = m.id
                                   AND c.destinatario_id = ?2)))",
         params![archivo_id, usuario_id, ahora_iso_utc()],
-        |row| row.get::<_, bool>(0),
+        |row| row.get::<bool>(0),
     )
 }
 
 /// Borra el registro de un archivo (limpieza si falla crear su mensaje;
 /// el blob en disco lo borra `main.rs`).
-pub fn borrar_archivo(db: &Connection, archivo_id: i64) -> DbResult<()> {
+pub fn borrar_archivo(db: &Conexion, archivo_id: i64) -> DbResult<()> {
     db.execute("DELETE FROM archivos WHERE id = ?1", params![archivo_id])?;
     Ok(())
 }
@@ -1595,7 +2535,7 @@ pub fn borrar_archivo(db: &Connection, archivo_id: i64) -> DbResult<()> {
 /// (p. ej. tras un apagado largo): la tarea periódica sigue drenando
 /// en las siguientes pasadas. El historial y la descarga filtran
 /// expirados por su cuenta, así que este loteo nunca sirve un vencido.
-pub fn limpiar_mensajes_expirados(db: &Connection) -> DbResult<Vec<MensajeExpirado>> {
+pub fn limpiar_mensajes_expirados(db: &Conexion) -> DbResult<Vec<MensajeExpirado>> {
     let tx = db.unchecked_transaction()?;
     // (id, sala_id, dm_para, autor_id, expira_en, archivo_id, nombre_disco)
     let vencidos: Vec<(
@@ -1637,7 +2577,7 @@ pub fn limpiar_mensajes_expirados(db: &Connection) -> DbResult<Vec<MensajeExpira
             let mut stmt = tx.prepare(
                 "SELECT destinatario_id FROM copias_mensaje WHERE mensaje_id = ?1",
             )?;
-            let filas = stmt.query_map(params![id], |row| row.get::<_, i64>(0))?;
+            let filas = stmt.query_map(params![id], |row| row.get::<i64>(0))?;
             filas.collect::<DbResult<Vec<i64>>>()?
         };
         tx.execute(
@@ -1652,7 +2592,7 @@ pub fn limpiar_mensajes_expirados(db: &Connection) -> DbResult<Vec<MensajeExpira
             let quedan: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM mensajes WHERE archivo_id = ?1)",
                 params![archivo_id],
-                |row| row.get::<_, bool>(0),
+                |row| row.get::<bool>(0),
             )?;
             if quedan {
                 nombre_disco = None;
@@ -1682,9 +2622,9 @@ pub fn limpiar_mensajes_expirados(db: &Connection) -> DbResult<Vec<MensajeExpira
 /// Lee un evento desde el punto de vista de `solicitante_id`: la fila
 /// trae su copia y `dm_con` se calcula para él.
 fn evento_desde_fila(
-    row: &rusqlite::Row<'_>,
+    row: &Fila,
     solicitante_id: i64,
-) -> rusqlite::Result<EventoCifrado> {
+) -> DbResult<EventoCifrado> {
     let sala_id: Option<i64> = row.get(1)?;
     let dm_para: Option<i64> = row.get(2)?;
     let creado_por: i64 = row.get(4)?;
@@ -1717,7 +2657,7 @@ const SELECT_EVENTO_CIFRADO: &str =
 /// creador (su propia copia). Exactamente uno de `sala_id`/`dm_para`
 /// viene con valor: grupo o conversación privada.
 pub fn insertar_evento_cifrado(
-    db: &Connection,
+    db: &Conexion,
     sala_id: Option<i64>,
     dm_para: Option<i64>,
     creado_por: i64,
@@ -1725,12 +2665,11 @@ pub fn insertar_evento_cifrado(
     copias: &[CopiaEntrada],
 ) -> DbResult<EventoCifrado> {
     let tx = db.unchecked_transaction()?;
-    tx.execute(
+    let evento_id = tx.insertar(
         "INSERT INTO eventos (sala_id, dm_para, fecha_hora, creado_por, creado_en)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![sala_id, dm_para, fecha_hora, creado_por, ahora_iso()],
     )?;
-    let evento_id = tx.last_insert_rowid();
     for copia in copias {
         tx.execute(
             "INSERT INTO copias_evento (evento_id, destinatario_id, iv, ciphertext)
@@ -1744,7 +2683,7 @@ pub fn insertar_evento_cifrado(
 }
 
 pub fn obtener_evento_para(
-    db: &Connection,
+    db: &Conexion,
     evento_id: i64,
     destinatario_id: i64,
 ) -> DbResult<Option<EventoCifrado>> {
@@ -1758,7 +2697,7 @@ pub fn obtener_evento_para(
 
 /// Eventos de una sala para un miembro: solo los que tienen copia suya.
 pub fn eventos_de_sala_para(
-    db: &Connection,
+    db: &Conexion,
     sala_id: i64,
     usuario_id: i64,
 ) -> DbResult<Vec<EventoCifrado>> {
@@ -1775,7 +2714,7 @@ pub fn eventos_de_sala_para(
 
 /// Eventos de un DM entre dos usuarios para uno de ellos (solo sus copias).
 pub fn eventos_dm_para(
-    db: &Connection,
+    db: &Conexion,
     usuario_id: i64,
     otro_id: i64,
 ) -> DbResult<Vec<EventoCifrado>> {
@@ -1793,7 +2732,7 @@ pub fn eventos_dm_para(
     filas.collect()
 }
 
-fn evento_base_desde_fila(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventoBase> {
+fn evento_base_desde_fila(row: &Fila) -> DbResult<EventoBase> {
     Ok(EventoBase {
         id: row.get(0)?,
         sala_id: row.get(1)?,
@@ -1808,7 +2747,7 @@ const SELECT_EVENTO_BASE: &str =
     "SELECT id, sala_id, dm_para, fecha_hora, creado_por, creado_en FROM eventos";
 
 /// Metadatos de un evento sin copia (para comprobar quién lo creó).
-pub fn obtener_evento(db: &Connection, evento_id: i64) -> DbResult<Option<EventoBase>> {
+pub fn obtener_evento(db: &Conexion, evento_id: i64) -> DbResult<Option<EventoBase>> {
     db.query_row(
         &format!("{SELECT_EVENTO_BASE} WHERE id = ?1"),
         params![evento_id],
@@ -1818,7 +2757,7 @@ pub fn obtener_evento(db: &Connection, evento_id: i64) -> DbResult<Option<Evento
 }
 
 /// Borra un evento y todas sus copias.
-pub fn borrar_evento(db: &Connection, evento_id: i64) -> DbResult<()> {
+pub fn borrar_evento(db: &Conexion, evento_id: i64) -> DbResult<()> {
     let tx = db.unchecked_transaction()?;
     tx.execute(
         "DELETE FROM copias_evento WHERE evento_id = ?1",
@@ -1830,17 +2769,17 @@ pub fn borrar_evento(db: &Connection, evento_id: i64) -> DbResult<()> {
 }
 
 /// Eventos aún sin avisar (para la tarea de recordatorios).
-pub fn eventos_sin_avisar(db: &Connection) -> DbResult<Vec<EventoBase>> {
+pub fn eventos_sin_avisar(db: &Conexion) -> DbResult<Vec<EventoBase>> {
     let mut stmt = db.prepare(&format!(
-        "{SELECT_EVENTO_BASE} WHERE avisado = 0 ORDER BY fecha_hora ASC"
+        "{SELECT_EVENTO_BASE} WHERE avisado = FALSE ORDER BY fecha_hora ASC"
     ))?;
-    let filas = stmt.query_map([], evento_base_desde_fila)?;
+    let filas = stmt.query_map(params![], evento_base_desde_fila)?;
     filas.collect()
 }
 
 /// Copias de un evento (para difundir el recordatorio personalizado:
 /// cada destinatario recibe la suya, nadie recibe la de otro).
-pub fn copias_de_evento(db: &Connection, evento_id: i64) -> DbResult<Vec<CopiaEntrada>> {
+pub fn copias_de_evento(db: &Conexion, evento_id: i64) -> DbResult<Vec<CopiaEntrada>> {
     let mut stmt = db.prepare(
         "SELECT destinatario_id, iv, ciphertext FROM copias_evento
           WHERE evento_id = ?1",
@@ -1855,9 +2794,9 @@ pub fn copias_de_evento(db: &Connection, evento_id: i64) -> DbResult<Vec<CopiaEn
     filas.collect()
 }
 
-pub fn marcar_evento_avisado(db: &Connection, evento_id: i64) -> DbResult<()> {
+pub fn marcar_evento_avisado(db: &Conexion, evento_id: i64) -> DbResult<()> {
     db.execute(
-        "UPDATE eventos SET avisado = 1 WHERE id = ?1",
+        "UPDATE eventos SET avisado = TRUE WHERE id = ?1",
         params![evento_id],
     )?;
     Ok(())
@@ -1879,7 +2818,7 @@ pub fn marcar_evento_avisado(db: &Connection, evento_id: i64) -> DbResult<()> {
 /// no debe seguir marcando actividad. `creado_en` es RFC 3339 en UTC,
 /// así que el orden lexicográfico coincide con el cronológico.
 pub fn conversaciones_de_usuario(
-    db: &Connection,
+    db: &Conexion,
     usuario_id: i64,
 ) -> DbResult<Vec<Conversacion>> {
     let mut stmt = db.prepare(
@@ -1918,7 +2857,7 @@ pub fn conversaciones_de_usuario(
                 WHERE u.id = ?1
                UNION ALL
                SELECT 'grupo' AS tipo, s.id AS id, s.nombre AS nombre,
-                      s.codigo AS codigo, 0 AS tiene_foto,
+                      s.codigo AS codigo, FALSE AS tiene_foto,
                       (SELECT MAX(m.creado_en)
                          FROM mensajes m
                          JOIN copias_mensaje c
@@ -1929,7 +2868,7 @@ pub fn conversaciones_de_usuario(
                  FROM salas s
                  JOIN sala_miembros sm ON sm.sala_id = s.id
                 WHERE sm.usuario_id = ?1
-           )
+           ) AS conversaciones
           ORDER BY (ultimo_mensaje_en IS NULL) ASC,
                    ultimo_mensaje_en DESC,
                    nombre ASC",
@@ -1940,7 +2879,7 @@ pub fn conversaciones_de_usuario(
             id: row.get(1)?,
             nombre: row.get(2)?,
             codigo: row.get(3)?,
-            tiene_foto: row.get::<_, i64>(4)? != 0,
+            tiene_foto: row.get::<i64>(4)? != 0,
             ultimo_mensaje_en: row.get(5)?,
         })
     })?;
@@ -1957,7 +2896,7 @@ pub fn conversaciones_de_usuario(
 // "sala:<id>", la misma forma que el contexto de cifrado del cliente.
 
 pub fn permiso_descarga_de(
-    db: &Connection,
+    db: &Conexion,
     usuario_id: i64,
     conversacion: &str,
 ) -> DbResult<bool> {
@@ -1973,7 +2912,7 @@ pub fn permiso_descarga_de(
 }
 
 pub fn poner_permiso_descarga(
-    db: &Connection,
+    db: &Conexion,
     usuario_id: i64,
     conversacion: &str,
     permitir: bool,
@@ -1985,16 +2924,16 @@ pub fn poner_permiso_descarga(
          ON CONFLICT(usuario_id, conversacion)
          DO UPDATE SET permitir = excluded.permitir,
                        actualizado_en = excluded.actualizado_en",
-        params![usuario_id, conversacion, permitir as i64, ahora_iso()],
+        params![usuario_id, conversacion, permitir, ahora_iso()],
     )?;
     Ok(())
 }
 
 /// ¿Hay ya algún admin en la BD? (para no dar admin a registros nuevos)
-pub fn hay_admin(db: &Connection) -> DbResult<bool> {
+pub fn hay_admin(db: &Conexion) -> DbResult<bool> {
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM usuarios WHERE es_admin = 1)",
-        [],
-        |row| row.get::<_, bool>(0),
+        "SELECT EXISTS(SELECT 1 FROM usuarios WHERE es_admin = TRUE)",
+        params![],
+        |row| row.get::<bool>(0),
     )
 }

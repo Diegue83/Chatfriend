@@ -1,6 +1,7 @@
 //! Servidor de mensajería con E2EE y acceso limitado.
 //!
-//! - REST con axum 0.8 + SQLite (rusqlite, bundled) tras la capa `db`.
+//! - REST con axum 0.8 tras la capa `db`: Postgres (Neon) si hay
+//!   `DATABASE_URL`, SQLite (rusqlite, bundled) si no.
 //! - Autenticación con token aleatorio guardado en la tabla `sesiones`
 //!   (header `Authorization: Bearer <token>`; en WebSocket, `?token=`).
 //! - E2EE con fan-out: el cliente cifra una copia por destinatario y el
@@ -12,7 +13,8 @@
 //!   amistad; solo amigos aceptados pueden DM/llamarse/verse en línea;
 //!   las salas solo entre usuarios aprobados. Todo se valida en cada
 //!   endpoint y en cada mensaje WebSocket.
-//! - Archivos: blob cifrado opaco en disco, descarga solo con Bearer y
+//! - Archivos: blob cifrado opaco (en `archivos.datos` BYTEA con
+//!   Postgres; en disco con SQLite), descarga solo con Bearer y
 //!   autorización por copia (no hay URLs públicas). El servidor no
 //!   clasifica el blob: foto, vídeo, nota de voz, documento… todo es
 //!   el mismo blob; mime/nombre/duración viajan en el plaintext.
@@ -37,8 +39,23 @@
 //! Variables de entorno:
 //! - `PORT`           puerto de escucha en 0.0.0.0 (defecto: 8080).
 //!                    Render inyecta `PORT`; hay que leerlo de ahí.
-//! - `DATABASE_PATH`  ruta del archivo SQLite (defecto: `mensajeria.db`)
-//! - `UPLOADS_DIR`    carpeta de archivos cifrados (defecto: `uploads`)
+//! - `DATABASE_URL`   connection string de Postgres (Neon:
+//!                    `postgres://...?sslmode=require`). Si está, todo
+//!                    persiste ahí, blobs incluidos. Es el secreto de
+//!                    runtime de Render; el de migraciones de GitHub
+//!                    Actions es otro (`NEON_DATABASE_URL`, ver
+//!                    `servidor/migraciones/README.md`).
+//! - `DATABASE_PATH`  ruta del archivo SQLite si no hay
+//!                    `DATABASE_URL` (defecto: `mensajeria.db`)
+//! - `UPLOADS_DIR`    carpeta de archivos cifrados en modo SQLite
+//!                    (defecto: `uploads`)
+//! - `BORRAR_TRAS_ENTREGA` política futura de borrar mensajes del
+//!                    servidor tras confirmar entrega (y expirar los
+//!                    no entregados). PREPARADA PERO DESACTIVADA:
+//!                    defecto `false` y, aunque se ponga `true`, el
+//!                    servidor avisa por log y NO borra nada hasta
+//!                    que Diego apruebe el cambio de historial que
+//!                    implica (ver README de base de datos).
 //! - `ADMIN_USUARIO`  opcional: nombre del admin sembrado desde el
 //!                    entorno (solo junto a `ADMIN_CLAVE`). Nadie se
 //!                    registra como admin desde la app.
@@ -53,11 +70,12 @@
 //!                    Sin ponerla: STUN de Google + TURN público de
 //!                    OpenRelay (solo para pruebas).
 //!
-//! Nota de despliegue: en Render el disco es efímero, así que SQLite y
-//! `uploads/` se pierden en cada despliegue/reinicio. La capa de datos
-//! está encapsulada en `db.rs` para migrar a Postgres sin tocar los
-//! handlers (ver el comentario al inicio de ese módulo); los archivos
-//! necesitarían almacenamiento externo (S3 o similar).
+//! Nota de despliegue: en Render el disco es efímero. Con
+//! `DATABASE_URL` (Neon) cuentas, historial, eventos y blobs viven en
+//! Postgres y sobreviven a reinicios/redeploys; sin ella, SQLite +
+//! `uploads/` se pierden como hasta v0.5.0. Ojo al límite de
+//! almacenamiento del plan gratuito de Neon (~0.5 GB): los blobs
+//! cuentan, y cada archivo puede pesar hasta 50 MB.
 //!
 //! Contrato completo de la API/WS y modelo de seguridad: ver
 //! `servidor/README.md`.
@@ -89,7 +107,7 @@ use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use db::{CopiaEntrada, EventoCifrado, MensajeCifrado, Sala, SolicitudConUsuario, Usuario};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
-use rusqlite::Connection;
+use db::Conexion as ConexionDb;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{io::AsyncWriteExt, sync::mpsc};
@@ -127,11 +145,16 @@ type Conexion = (u64, mpsc::UnboundedSender<Message>);
 
 #[derive(Clone)]
 struct AppState {
-    /// Conexión SQLite única tras un Mutex. Las operaciones son cortas y
-    /// nunca se mantiene el bloqueo durante un `.await`, así que basta
-    /// para un prototipo. Con Postgres esto sería un pool (ver `db.rs`).
-    db: Arc<Mutex<Connection>>,
+    /// Conexión única tras un Mutex (Postgres de Neon si hay
+    /// `DATABASE_URL`; SQLite si no). Las operaciones son cortas y
+    /// nunca se mantiene el bloqueo durante un `.await`, así que a
+    /// esta escala basta una conexión sin pool (ver `db.rs`).
+    db: Arc<Mutex<ConexionDb>>,
     uploads_dir: PathBuf,
+    /// true con Postgres: el blob cifrado se guarda en
+    /// `archivos.datos` (BYTEA) y persiste; false con SQLite: va a
+    /// disco en `uploads_dir`, como hasta v0.5.0.
+    blobs_en_bd: bool,
     /// Usuarios conectados por WebSocket: usuario_id -> conexiones abiertas
     /// (un usuario puede tener varias pestañas/dispositivos a la vez).
     clientes: Arc<Mutex<HashMap<i64, Vec<Conexion>>>>,
@@ -144,7 +167,7 @@ struct AppState {
 }
 
 impl AppState {
-    fn db(&self) -> MutexGuard<'_, Connection> {
+    fn db(&self) -> MutexGuard<'_, ConexionDb> {
         // Si un hilo entró en pánico con el bloqueo tomado, seguimos usando
         // la conexión en vez de tumbar todo el servidor.
         self.db.lock().unwrap_or_else(|e| e.into_inner())
@@ -670,7 +693,7 @@ fn normalizar_codigo(codigo: &str) -> String {
 }
 
 /// Comprueba que la sala existe y que el usuario es miembro.
-fn exigir_miembro(db: &Connection, sala_id: i64, usuario_id: i64) -> ApiResult<()> {
+fn exigir_miembro(db: &ConexionDb, sala_id: i64, usuario_id: i64) -> ApiResult<()> {
     if !db::sala_existe(db, sala_id)? {
         return Err(ApiError::not_found("la sala no existe"));
     }
@@ -682,7 +705,7 @@ fn exigir_miembro(db: &Connection, sala_id: i64, usuario_id: i64) -> ApiResult<(
 
 /// Comprueba que dos usuarios son amigos aceptados (requisito para DM,
 /// llamadas y presencia). Sin amistad no hay contacto directo.
-fn exigir_amistad(db: &Connection, usuario_id: i64, otro_id: i64) -> ApiResult<()> {
+fn exigir_amistad(db: &ConexionDb, usuario_id: i64, otro_id: i64) -> ApiResult<()> {
     // DM consigo mismo: no hace falta amistad con uno mismo.
     if usuario_id == otro_id {
         return Ok(());
@@ -698,7 +721,7 @@ fn exigir_amistad(db: &Connection, usuario_id: i64, otro_id: i64) -> ApiResult<(
 /// Usuario destino de un DM: debe existir (404 si no) y, si
 /// `exigir_aprobado`, estar aprobado (no se escribe a desactivados).
 fn obtener_otro_usuario(
-    db: &Connection,
+    db: &ConexionDb,
     otro_id: i64,
     exigir_aprobado: bool,
 ) -> ApiResult<Usuario> {
@@ -861,7 +884,7 @@ async fn version_app() -> Json<Value> {
     let version = std::env::var("VERSION_APP")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "0.5.0".to_string());
+        .unwrap_or_else(|| "0.6.0".to_string());
     let url_descarga = std::env::var("URL_APK").unwrap_or_default();
     let notas = std::env::var("NOTAS_VERSION").unwrap_or_default();
     Json(json!({
@@ -1811,7 +1834,7 @@ enum DestinoArchivo {
 /// leer el multipart (fallar rápido) y otra vez al insertar (la
 /// membresía/amistad pudo cambiar durante la subida).
 fn destinatarios_para_archivo(
-    db: &Connection,
+    db: &ConexionDb,
     usuario_id: i64,
     destino: DestinoArchivo,
 ) -> ApiResult<Vec<i64>> {
@@ -1892,6 +1915,10 @@ async fn procesar_subida_archivo(
 
     let ruta = state.uploads_dir.join(nombre_disco);
     let mut tamano_archivo: Option<u64> = None;
+    // Con Postgres el blob se acumula en memoria (máx. 50 MB, ya
+    // acotado abajo) y se guarda en `archivos.datos`; con SQLite se
+    // escribe a disco en streaming como siempre.
+    let mut datos_archivo: Option<Vec<u8>> = None;
     let mut copias_json: Option<String> = None;
     let mut expira_en_campo: Option<String> = None;
     let mut duracion_campo: Option<String> = None;
@@ -1903,13 +1930,18 @@ async fn procesar_subida_archivo(
     {
         match campo.name() {
             Some("archivo") if tamano_archivo.is_none() => {
-                let mut archivo = tokio::fs::File::create(&ruta).await.map_err(|e| {
-                    eprintln!("no se pudo crear {}: {e}", ruta.display());
-                    ApiError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "no se pudo guardar el archivo",
-                    )
-                })?;
+                let mut archivo_disco = if state.blobs_en_bd {
+                    None
+                } else {
+                    Some(tokio::fs::File::create(&ruta).await.map_err(|e| {
+                        eprintln!("no se pudo crear {}: {e}", ruta.display());
+                        ApiError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "no se pudo guardar el archivo",
+                        )
+                    })?)
+                };
+                let mut datos: Vec<u8> = Vec::new();
                 let mut total: u64 = 0;
                 loop {
                     match campo.chunk().await {
@@ -1921,13 +1953,20 @@ async fn procesar_subida_archivo(
                                     "el archivo supera el límite de 50 MB",
                                 ));
                             }
-                            archivo.write_all(&trozo).await.map_err(|e| {
-                                eprintln!("error escribiendo {}: {e}", ruta.display());
-                                ApiError::new(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "no se pudo guardar el archivo",
-                                )
-                            })?;
+                            if let Some(archivo) = archivo_disco.as_mut() {
+                                archivo.write_all(&trozo).await.map_err(|e| {
+                                    eprintln!(
+                                        "error escribiendo {}: {e}",
+                                        ruta.display()
+                                    );
+                                    ApiError::new(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "no se pudo guardar el archivo",
+                                    )
+                                })?;
+                            } else {
+                                datos.extend_from_slice(&trozo);
+                            }
                         }
                         Ok(None) => break,
                         Err(e) => {
@@ -1937,11 +1976,14 @@ async fn procesar_subida_archivo(
                         }
                     }
                 }
-                drop(archivo);
+                drop(archivo_disco);
                 if total == 0 {
                     return Err(ApiError::bad_request("el archivo está vacío"));
                 }
                 tamano_archivo = Some(total);
+                if state.blobs_en_bd {
+                    datos_archivo = Some(datos);
+                }
             }
             Some("copias") if copias_json.is_none() => {
                 let texto = campo.text().await.map_err(|e| {
@@ -2034,6 +2076,7 @@ async fn procesar_subida_archivo(
             dm_para,
             nombre_disco,
             tamano as i64,
+            datos_archivo.as_deref(),
         )?;
         match db::insertar_mensaje_cifrado(
             &db,
@@ -2093,7 +2136,7 @@ struct PermisoDescargaEntrada {
 
 /// Clave y propietarios de una conversación DM o sala.
 fn conversacion_descarga(
-    db: &Connection,
+    db: &ConexionDb,
     usuario_id: i64,
     sala_id: Option<i64>,
     dm_con: Option<i64>,
@@ -2116,7 +2159,7 @@ fn conversacion_descarga(
 }
 
 fn estado_permiso_descarga(
-    db: &Connection,
+    db: &ConexionDb,
     usuario_id: i64,
     clave: &str,
     propietarios: &[i64],
@@ -2207,7 +2250,7 @@ async fn descargar_archivo(
     Path(archivo_id): Path<i64>,
     Query(consulta): Query<DescargarQuery>,
 ) -> ApiResult<Response> {
-    let nombre_disco = {
+    let (nombre_disco, datos_en_bd) = {
         let db = state.db();
         let archivo = db::obtener_archivo(&db, archivo_id)?
             .ok_or_else(|| ApiError::not_found("el archivo no existe"))?;
@@ -2243,18 +2286,27 @@ async fn descargar_archivo(
                 ));
             }
         }
-        archivo.nombre_disco
+        // Con Postgres el blob vive en la BD; en SQLite (o archivos
+        // anteriores a v0.6.0) está en disco y esto viene None.
+        let datos_en_bd = db::obtener_datos_archivo(&db, archivo_id)?;
+        (archivo.nombre_disco, datos_en_bd)
     };
 
-    // Defensa en profundidad: el nombre viene de la BD (lo generamos
-    // nosotros), pero jamás debe poder salir de uploads/.
-    if !es_nombre_disco_seguro(&nombre_disco) {
-        return Err(ApiError::not_found("el archivo no existe"));
-    }
-    let ruta = state.uploads_dir.join(&nombre_disco);
-    let contenido = tokio::fs::read(&ruta)
-        .await
-        .map_err(|_| ApiError::not_found("el archivo no existe"))?;
+    let contenido = match datos_en_bd {
+        Some(datos) => datos,
+        None => {
+            // Defensa en profundidad: el nombre viene de la BD (lo
+            // generamos nosotros), pero jamás debe poder salir de
+            // uploads/.
+            if !es_nombre_disco_seguro(&nombre_disco) {
+                return Err(ApiError::not_found("el archivo no existe"));
+            }
+            let ruta = state.uploads_dir.join(&nombre_disco);
+            tokio::fs::read(&ruta)
+                .await
+                .map_err(|_| ApiError::not_found("el archivo no existe"))?
+        }
+    };
 
     Ok((
         [
@@ -2785,7 +2837,6 @@ async fn main() {
         .ok()
         .and_then(|valor| valor.parse().ok())
         .unwrap_or(8080);
-    let ruta_db = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "mensajeria.db".to_owned());
     let uploads_dir =
         PathBuf::from(std::env::var("UPLOADS_DIR").unwrap_or_else(|_| "uploads".to_owned()));
     // Admin por entorno (opcional): solo se siembra con ADMIN_USUARIO
@@ -2795,11 +2846,33 @@ async fn main() {
         .map(|valor| valor.trim().to_owned())
         .filter(|valor| !valor.is_empty());
 
-    std::fs::create_dir_all(&uploads_dir)
-        .unwrap_or_else(|e| panic!("no se pudo crear {}: {e}", uploads_dir.display()));
+    // Política de borrado tras entrega: preparada pero DESACTIVADA.
+    // Aunque la variable venga en true, no se borra nada: cambiaría
+    // el historial que hoy ven los clientes y requiere aprobación
+    // expresa de Diego (impacto documentado en
+    // servidor/migraciones/README.md). La expiración de efímeros
+    // existente no depende de esto y sigue igual.
+    let borrar_tras_entrega = std::env::var("BORRAR_TRAS_ENTREGA")
+        .map(|valor| matches!(valor.trim().to_lowercase().as_str(), "true" | "1" | "si"))
+        .unwrap_or(false);
+    if borrar_tras_entrega {
+        eprintln!(
+            "BORRAR_TRAS_ENTREGA=true: la política de borrado tras              entrega aún no está aprobada ni implementada; se sigue              conservando el historial como hasta ahora"
+        );
+    }
 
-    let conexion = Connection::open(&ruta_db)
-        .unwrap_or_else(|e| panic!("no se pudo abrir la base de datos {ruta_db}: {e}"));
+    // Postgres (Neon) si hay DATABASE_URL; SQLite si no. Con
+    // Postgres los blobs van a la BD y `uploads/` ni se crea.
+    let conexion = ConexionDb::abrir_desde_entorno()
+        .unwrap_or_else(|e| panic!("no se pudo abrir la base de datos: {e}"));
+    let blobs_en_bd = conexion.es_postgres();
+    if blobs_en_bd {
+        println!("base de datos: Postgres (DATABASE_URL); blobs en archivos.datos");
+    } else {
+        println!("base de datos: SQLite (sin DATABASE_URL); blobs en disco");
+        std::fs::create_dir_all(&uploads_dir)
+            .unwrap_or_else(|e| panic!("no se pudo crear {}: {e}", uploads_dir.display()));
+    }
     db::crear_esquema(&conexion).expect("no se pudo crear el esquema de la base de datos");
     // Admin persistente por entorno: con ADMIN_USUARIO + ADMIN_CLAVE la
     // cuenta se crea o se actualiza (clave incluida) en cada arranque,
@@ -2837,6 +2910,7 @@ async fn main() {
     let state = AppState {
         db: Arc::new(Mutex::new(conexion)),
         uploads_dir,
+        blobs_en_bd,
         clientes: Arc::new(Mutex::new(HashMap::new())),
         admin_usuario,
         admin_sembrado,

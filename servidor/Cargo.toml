@@ -7,6 +7,12 @@ edition = "2021"
 axum = { version = "0.8", features = ["ws", "multipart"] }
 tokio = { version = "1", features = ["full"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+# Postgres síncrono (Neon) con TLS del sistema vía OpenSSL
+# (postgres-native-tls): compila en Debian slim con libssl-dev y
+# corre con libssl3; ver servidor/Dockerfile.
+postgres = "0.19"
+postgres-native-tls = "0.5"
+native-tls = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tower-http = { version = "0.6", features = ["cors"] }

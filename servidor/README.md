@@ -1,6 +1,7 @@
 # servidor-mensajeria
 
-Servidor Rust (axum 0.8 + tokio + SQLite vía rusqlite) de Chatfriend:
+Servidor Rust (axum 0.8 + tokio; Postgres de Neon con `DATABASE_URL`
+o SQLite vía rusqlite sin ella) de Chatfriend:
 cuentas con acceso limitado, conversaciones privadas 1 a 1 entre amigos
 aceptados y chats grupales (salas), todo con **cifrado extremo a extremo
 (E2EE) por fan-out**: el cliente cifra una copia por destinatario y el
@@ -111,8 +112,10 @@ Escucha en `0.0.0.0:$PORT` (Render inyecta `PORT`; sin esa variable usa
 | Variable        | Defecto         | Descripción                                                                 |
 | --------------- | --------------- | --------------------------------------------------------------------------- |
 | `PORT`          | `8080`          | Puerto de escucha                                                           |
-| `DATABASE_PATH` | `mensajeria.db` | Archivo SQLite (se crea solo)                                               |
-| `UPLOADS_DIR`   | `uploads`       | Carpeta de blobs cifrados                                                   |
+| `DATABASE_URL`  | _(sin poner)_   | Connection string de Postgres (Neon, `postgres://...?sslmode=require`). Si está, todo persiste ahí, blobs en `archivos.datos` (BYTEA). Secreto de runtime de Render; el de migraciones de GitHub Actions es `NEON_DATABASE_URL` (ver `migraciones/README.md`) |
+| `DATABASE_PATH` | `mensajeria.db` | Archivo SQLite si no hay `DATABASE_URL` (se crea solo)                      |
+| `UPLOADS_DIR`   | `uploads`       | Carpeta de blobs cifrados en modo SQLite                                    |
+| `BORRAR_TRAS_ENTREGA` | `false`   | Política futura de borrar mensajes tras entrega: preparada pero DESACTIVADA; en `true` solo avisa por log y no borra nada hasta aprobar su impacto en el historial |
 | `ADMIN_USUARIO` | _(sin poner)_   | Nombre del admin sembrado desde el entorno (con `ADMIN_CLAVE`). Sin `ADMIN_CLAVE` no se siembra ni se promueve a nadie |
 | `ADMIN_CLAVE`   | _(sin poner)_   | Contraseña de ese admin. Con `ADMIN_USUARIO`, en cada arranque la cuenta se crea si no existe o se actualiza (clave incluida) si ya existe: persiste aunque el disco de Render se borre, sin registrarla a mano |
 | `ICE_SERVERS_JSON` | _(sin poner)_ | Array JSON de `iceServers` WebRTC para `GET /api/ice`. Sin poner: STUN de Google + TURN público de OpenRelay (pruebas) |
@@ -447,18 +450,25 @@ prototipo y la adapta:
 
 ## Notas de diseño
 
-- Todo el SQL vive en `src/db.rs` (funciones por entidad que reciben la
-  conexión); los handlers no escriben SQL. Es la costura para migrar a
-  Postgres: el comentario al inicio de `db.rs` detalla qué cambiaría
-  (sqlx + pool async, placeholders `$1`, `RETURNING id`, tipos).
-- Ojo en Render: el disco es efímero, así que el archivo SQLite y
-  `uploads/` se pierden en cada despliegue/reinicio. Para datos que
-  sobrevivan hace falta Postgres (Render lo ofrece) y almacenamiento
-  externo para los archivos. Y ojo con el E2EE: si la BD se pierde, los
-  ciphertext se pierden con ella; las claves privadas viven en los
-  dispositivos, así que sin respaldo del cliente no hay recuperación.
-- Una sola conexión SQLite tras un `Mutex`: suficiente para el prototipo
-  y sin bloqueos durante `.await`. Las comprobaciones de invitación/
+- Todo el SQL vive en `src/db.rs` (funciones por entidad que reciben
+  `&Conexion`); los handlers no escriben SQL. `Conexion` es una capa
+  propia con dos motores: Postgres síncrono (crate `postgres` + TLS)
+  si hay `DATABASE_URL`, SQLite si no. El SQL se escribe una vez con
+  placeholders `?N` (se traducen a `$N` en Postgres), booleanos
+  `TRUE`/`FALSE` y parámetros tipados; los ids salen de
+  `last_insert_rowid` o `RETURNING id` según el motor.
+- En Render el disco es efímero: con `DATABASE_URL` (Neon) cuentas,
+  historial y blobs persisten fuera; sin ella, SQLite + `uploads/`
+  se pierden en cada despliegue/reinicio. Ojo al límite gratuito de
+  Neon (~0.5 GB, blobs incluidos). Y ojo con el E2EE: si la BD se
+  pierde, los ciphertext se pierden con ella; las claves privadas
+  viven en los dispositivos, así que sin respaldo del cliente no
+  hay recuperación. Esquema versionado con Flyway y guía completa
+  en `migraciones/README.md`.
+- Una sola conexión tras un `Mutex`: suficiente a esta escala y sin
+  bloqueos durante `.await`. Si Neon cierra la conexión por
+  inactividad, la siguiente operación fuera de transacción
+  reconecta y reintenta una vez. Las comprobaciones de invitación/
   fan-out y la inserción van bajo el mismo bloqueo o en transacción.
 
 ## Actualización automática: GET /api/version
@@ -466,12 +476,12 @@ prototipo y la adapta:
 Endpoint público que anuncia la versión más reciente de la app:
 
 ```json
-{ "version": "0.5.0", "url_descarga": "https://…/chatfriends.apk", "notas": "Qué cambió" }
+{ "version": "0.6.0", "url_descarga": "https://…/chatfriends.apk", "notas": "Qué cambió" }
 ```
 
 Se controla con variables de entorno, sin tocar código ni la BD:
 
-- `VERSION_APP`: versión publicada (defecto `0.5.0`).
+- `VERSION_APP`: versión publicada (defecto `0.6.0`).
 - `URL_APK`: enlace directo y público al APK (defecto vacío: el
   cliente no ofrece actualización).
 - `NOTAS_VERSION`: texto corto de novedades (defecto vacío).
@@ -531,3 +541,27 @@ pon su lista en `ICE_SERVERS_JSON`.
 - **Llamada**: `GET /api/ice` sin cambios de contrato; el cliente
   registra diagnóstico (candidatos, errores ICE, ruta elegida) y
   reintenta con ICE restart. OpenRelay sigue siendo solo pruebas.
+
+## Postgres en Neon + Flyway (v0.6.0)
+
+- Con `DATABASE_URL` (connection string de Neon con
+  `sslmode=require`) todo persiste en Postgres: tablas, foto de
+  perfil y blobs multimedia (`archivos.datos` BYTEA). Sin ella,
+  SQLite + disco como siempre. API y cliente sin cambios.
+- El esquema se versiona con Flyway en `migraciones/`
+  (`V1__initial_schema.sql`) y lo aplica el workflow
+  `.github/workflows/database-migrations.yml` (manual o al tocar
+  las migraciones en `main`) con el secreto `NEON_DATABASE_URL`,
+  separado del `DATABASE_URL` de runtime en Render. El servidor
+  además crea el esquema al arrancar (`IF NOT EXISTS`) como red de
+  seguridad; ambos deben coincidir.
+- Límite gratuito de Neon: ~0.5 GB de almacenamiento, blobs
+  incluidos (cada archivo puede pesar hasta 50 MB).
+- `BORRAR_TRAS_ENTREGA=false` por defecto: la política de borrar
+  mensajes tras confirmar entrega (y expirar no entregados) está
+  preparada pero desactivada; activarla rompería el historial
+  recuperable desde el servidor y requiere aprobación previa. La
+  expiración de efímeros existente no cambia.
+- Guía completa (arquitectura, diagrama, tablas, secretos,
+  migraciones nuevas, restauración PITR/branch, seguridad):
+  `migraciones/README.md`.

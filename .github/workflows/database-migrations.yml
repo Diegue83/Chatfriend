@@ -1,0 +1,131 @@
+name: Migraciones de base de datos (Flyway + Neon)
+
+# Aplica las migraciones versionadas de servidor/migraciones/ contra
+# Neon con Flyway. Corre a mano (workflow_dispatch) o al hacer push a
+# main tocando las migraciones o este workflow.
+#
+# Secretos (Settings > Secrets and variables > Actions):
+#   NEON_DATABASE_URL   connection string de Neon para MIGRACIONES
+#                       (postgres://...?sslmode=require). Es un secreto
+#                       distinto del DATABASE_URL de runtime en Render.
+#   NEON_DB_USER        opcional: usuario de migraciones si difiere
+#                       del de la URL.
+#   NEON_DB_PASSWORD    opcional: su contraseña.
+# Nunca se imprimen: el paso de preparación los enmascara y solo pasa
+# a Flyway una URL JDBC sin contraseña.
+#
+# Sin despliegue de producción sin autorización: este workflow solo
+# corre cuando alguien hace push a main con migraciones nuevas o lo
+# lanza a mano. Revisa el SQL antes de mergear: nunca DROP
+# destructivo (hay una guarda que lo rechaza).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "servidor/migraciones/**"
+      - ".github/workflows/database-migrations.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: database-migrations
+  cancel-in-progress: false
+
+jobs:
+  flyway:
+    name: Flyway validate + migrate (Neon)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # El repo usa formato de objetos SHA-256: actions/checkout crea el
+      # repo local en SHA-1 y git falla con "mismatched algorithms".
+      # Se descarga a mano inicializando el repo local en SHA-256
+      # (mismo patrón que build-android.yml).
+      - name: Descargar código (repo SHA-256)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin main
+          git checkout FETCH_HEAD
+
+      - name: Guarda anti-DROP destructivo
+        run: |
+          if grep -RInE '\b(DROP[[:space:]]+(TABLE|DATABASE|SCHEMA)|TRUNCATE)\b' servidor/migraciones/*.sql; then
+            echo "::error::Migración con DROP/TRUNCATE destructivo: no se aplica. Usa cambios aditivos."
+            exit 1
+          fi
+          echo "Sin DROP/TRUNCATE destructivos en servidor/migraciones/"
+
+      # Convierte la connection string de Neon a URL JDBC de Flyway
+      # sin imprimir secretos: la contraseña va aparte, enmascarada,
+      # y se exige TLS (sslmode=require; si falta, se añade; si viene
+      # sslmode=disable, se falla).
+      - name: Preparar conexión Flyway (TLS obligatorio)
+        env:
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          NEON_DB_USER: ${{ secrets.NEON_DB_USER }}
+          NEON_DB_PASSWORD: ${{ secrets.NEON_DB_PASSWORD }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, sys
+          from urllib.parse import urlparse, parse_qsl, urlencode, unquote
+
+          url = os.environ.get("NEON_DATABASE_URL", "").strip()
+          if not url:
+              sys.exit("Falta el secreto NEON_DATABASE_URL (Settings > Secrets and variables > Actions).")
+          partes = urlparse(url)
+          if partes.scheme not in ("postgres", "postgresql") or not partes.hostname:
+              sys.exit("NEON_DATABASE_URL no parece una connection string de Postgres.")
+          usuario = os.environ.get("NEON_DB_USER", "").strip() or unquote(partes.username or "")
+          clave = os.environ.get("NEON_DB_PASSWORD", "") or unquote(partes.password or "")
+          if not usuario or not clave:
+              sys.exit("Faltan usuario/contraseña: van en NEON_DATABASE_URL o en NEON_DB_USER/NEON_DB_PASSWORD.")
+          parametros = dict(parse_qsl(partes.query))
+          sslmode = parametros.get("sslmode", "require")
+          if sslmode == "disable":
+              sys.exit("sslmode=disable no está permitido: la conexión a Neon debe ir con TLS.")
+          parametros["sslmode"] = "require"
+          # Parámetros de Neon que el driver JDBC no necesita.
+          parametros.pop("channel_binding", None)
+          parametros.pop("options", None)
+          puerto = partes.port or 5432
+          jdbc = f"jdbc:postgresql://{partes.hostname}:{puerto}{partes.path}?{urlencode(parametros)}"
+          # Enmascarar antes de escribir nada al entorno del job.
+          print(f"::add-mask::{clave}")
+          with open(os.environ["GITHUB_ENV"], "a") as entorno:
+              entorno.write(f"FLYWAY_URL={jdbc}\n")
+              entorno.write(f"FLYWAY_USER={usuario}\n")
+              entorno.write(f"FLYWAY_PASSWORD={clave}\n")
+          print("Conexión preparada (host y credenciales no se imprimen).")
+          PYEOF
+
+      # validate comprueba checksums de migraciones ya aplicadas;
+      # migrate aplica las pendientes; info deja el estado en el log
+      # (versiones y estados, sin datos de usuarios).
+      # connectRetries da margen a que Neon despierte el compute.
+      - name: Flyway validate + migrate + info
+        run: |
+          docker run --rm \
+            -v "$PWD/servidor/migraciones:/flyway/sql:ro" \
+            -e FLYWAY_URL -e FLYWAY_USER -e FLYWAY_PASSWORD \
+            flyway/flyway:11 \
+            -locations=filesystem:/flyway/sql \
+            -connectRetries=10 \
+            validate migrate info
+
+      - name: Resumen
+        if: always()
+        run: |
+          {
+            echo "### Migraciones Flyway (Neon)"
+            echo ""
+            echo "- Resultado del job: ${{ job.status }}"
+            echo "- Migraciones en el repo:"
+            ls servidor/migraciones/V*.sql | sed 's/^/  - /'
+            echo "- Sin datos sensibles en este resumen (ni host, ni usuario, ni contraseña)."
+          } >> "$GITHUB_STEP_SUMMARY"
