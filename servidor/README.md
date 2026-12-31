@@ -114,6 +114,15 @@ Escucha en `0.0.0.0:$PORT` (Render inyecta `PORT`; sin esa variable usa
 | `DATABASE_PATH` | `mensajeria.db` | Archivo SQLite (se crea solo)                                               |
 | `UPLOADS_DIR`   | `uploads`       | Carpeta de blobs cifrados                                                   |
 | `ADMIN_USUARIO` | _(sin poner)_   | Nombre que entra como admin+aprobado al registrarse; si ya existe en la BD, se promueve a admin+aprobado en cada arranque |
+| `ADMIN_CLAVE`   | _(sin poner)_   | Contraseña de ese admin. Con `ADMIN_USUARIO`, en cada arranque la cuenta se crea si no existe o se actualiza (clave incluida) si ya existe: persiste aunque el disco de Render se borre, sin registrarla a mano |
+| `ICE_SERVERS_JSON` | _(sin poner)_ | Array JSON de `iceServers` WebRTC para `GET /api/ice`. Sin poner: STUN de Google + TURN público de OpenRelay (pruebas) |
+
+**Admin persistente en Render**: pon `ADMIN_USUARIO=Diegue` y
+`ADMIN_CLAVE` con tu contraseña en las variables de entorno del
+servicio (nunca en el repo). Al arrancar, el servidor crea esa
+cuenta como admin aprobada o, si ya existe con otra clave, la
+actualiza a la del entorno. Así no hay que registrarla tras cada
+borrado del disco efímero.
 
 ## Objetos
 
@@ -461,7 +470,7 @@ Endpoint público que anuncia la versión más reciente de la app:
 
 Se controla con variables de entorno, sin tocar código ni la BD:
 
-- `VERSION_APP`: versión publicada (defecto `0.2.0`).
+- `VERSION_APP`: versión publicada (defecto `0.3.0`).
 - `URL_APK`: enlace directo y público al APK (defecto vacío: el
   cliente no ofrece actualización).
 - `NOTAS_VERSION`: texto corto de novedades (defecto vacío).
@@ -471,3 +480,12 @@ fija, súbelo a un lugar descargable sin sesión (GitHub Release
 público u otro hosting; el repo es privado), y actualiza las tres
 variables en Render. El cliente compara con su versión y ofrece la
 descarga; Android instala encima al ser la misma firma.
+
+## Llamadas: GET /api/ice
+
+Devuelve `{ "iceServers": [...] }` para `RTCPeerConnection` (solo
+usuarios aprobados). Sin `ICE_SERVERS_JSON`: STUN de Google + TURN
+público de OpenRelay (`openrelay.metered.ca`, credenciales públicas)
+para atravesar NAT simétrico/CGNAT. OpenRelay es solo para pruebas
+(compartido, sin garantías); para uso serio monta coturn propio y
+pon su lista en `ICE_SERVERS_JSON`.
