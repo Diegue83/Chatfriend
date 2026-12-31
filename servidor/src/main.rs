@@ -793,6 +793,25 @@ async fn salud() -> Json<Value> {
     Json(json!({ "ok": true }))
 }
 
+/// Versión más reciente de la app para la actualización automática.
+/// Público y sin datos sensibles: solo anuncia qué versión hay, dónde
+/// descargar el APK y las notas. Se controla con variables de entorno
+/// en Render (VERSION_APP, URL_APK, NOTAS_VERSION); sin configurarlas
+/// devuelve la versión base y URL vacía, y el cliente no ofrece nada.
+async fn version_app() -> Json<Value> {
+    let version = std::env::var("VERSION_APP")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "0.2.0".to_string());
+    let url_descarga = std::env::var("URL_APK").unwrap_or_default();
+    let notas = std::env::var("NOTAS_VERSION").unwrap_or_default();
+    Json(json!({
+        "version": version,
+        "url_descarga": url_descarga,
+        "notas": notas,
+    }))
+}
+
 /// Registro con acceso limitado:
 /// - El primer usuario de la BD entra aprobado y admin.
 /// - Si el nombre coincide con `ADMIN_USUARIO`, aprobado y admin.
@@ -2510,6 +2529,7 @@ async fn main() {
     // La URL es la misma; el nombre solo vive en el código.
     let app = Router::new()
         .route("/api/salud", get(salud))
+        .route("/api/version", get(version_app))
         .route("/api/registro", post(registro))
         .route("/api/login", post(login))
         .route("/api/yo", get(yo))
