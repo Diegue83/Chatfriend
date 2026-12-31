@@ -13,7 +13,14 @@
 //!   las salas solo entre usuarios aprobados. Todo se valida en cada
 //!   endpoint y en cada mensaje WebSocket.
 //! - Archivos: blob cifrado opaco en disco, descarga solo con Bearer y
-//!   autorización por copia (no hay URLs públicas).
+//!   autorización por copia (no hay URLs públicas). El servidor no
+//!   clasifica el blob: foto, vídeo, nota de voz, documento… todo es
+//!   el mismo blob; mime/nombre/duración viajan en el plaintext.
+//! - Mensajes efímeros: el envío acepta `expira_en` (ISO 8601) o
+//!   `duracion_segundos` opcionales; el servidor guarda la expiración
+//!   por mensaje, la difunde en `MensajeCifrado.expira_en`, borra
+//!   copias y blob al vencer (al arrancar, cada 30 s y al servir
+//!   historial) y avisa por WS con `{tipo:"mensaje_expirado",...}`.
 //! - Privacidad entre usuarios: nadie ve a otros usuarios sin tener su
 //!   código CF exacto. No hay directorio; las vistas de otros usuarios
 //!   (miembros de sala, amigos, solicitudes, conversaciones, avisos WS)
@@ -68,7 +75,7 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use db::{CopiaEntrada, EventoCifrado, MensajeCifrado, Sala, SolicitudConUsuario, Usuario};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
@@ -97,6 +104,9 @@ const MAX_CIPHERTEXT: usize = 64 * 1024;
 const MAX_COPIAS_JSON: usize = 4 * 1024 * 1024;
 /// Clave pública JWK como string: ~2 KB máximo.
 const MAX_CLAVE_PUBLICA: usize = 2048;
+/// Duración máxima de un mensaje efímero: 365 días. Más allá ya no es
+/// efímero, es historial con fecha de borrado lejana; el mínimo es 1 s.
+const MAX_DURACION_EFIMERO_SEGUNDOS: i64 = 365 * 24 * 60 * 60;
 
 // ---------------------------------------------------------------------------
 // Estado compartido
@@ -467,10 +477,21 @@ struct UnirseSala {
     codigo: String,
 }
 
-/// Cuerpo de los POST de mensajes cifrados: una copia por destinatario.
+/// Cuerpo de los POST de mensajes cifrados: una copia por destinatario
+/// y, opcionalmente, la expiración del mensaje efímero. Se manda SOLO
+/// uno de los dos campos (o ninguno = no expira):
+/// - `duracion_segundos`: segundos desde que el servidor acepta el
+///   mensaje (recomendado: manda el reloj del servidor, no el del
+///   cliente). Entero entre 1 y 31_536_000 (365 días).
+/// - `expira_en`: instante ISO 8601 futuro, p. ej.
+///   `2026-12-31T20:00:00Z` (con zona también vale; se normaliza a UTC).
 #[derive(Deserialize)]
 struct EnviarCopias {
     copias: Vec<CopiaEntrada>,
+    #[serde(default)]
+    expira_en: Option<String>,
+    #[serde(default)]
+    duracion_segundos: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -513,6 +534,67 @@ fn parsear_fecha(texto: &str) -> Option<DateTime<Utc>> {
         }
     }
     None
+}
+
+/// Resuelve la expiración pedida al enviar un mensaje a su forma
+/// guardada: instante UTC canónico con milisegundos
+/// (`2026-12-31T20:00:00.000Z`), o `None` si el mensaje no expira.
+/// Acepta `duracion_segundos` (desde ahora, reloj del servidor) o
+/// `expira_en` (ISO 8601 futuro), pero no ambos: si el cliente manda
+/// los dos, no hay forma de saber cuál manda. Rango válido: de 1
+/// segundo a 365 días en el futuro.
+fn resolver_expiracion(
+    expira_en: Option<&str>,
+    duracion_segundos: Option<i64>,
+) -> ApiResult<Option<String>> {
+    let ahora = Utc::now();
+    let limite = ahora + chrono::Duration::seconds(MAX_DURACION_EFIMERO_SEGUNDOS);
+    let fecha = match (expira_en, duracion_segundos) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError::bad_request(
+                "manda solo uno: expira_en o duracion_segundos",
+            ));
+        }
+        (None, None) => return Ok(None),
+        (None, Some(segundos)) => {
+            if !(1..=MAX_DURACION_EFIMERO_SEGUNDOS).contains(&segundos) {
+                return Err(ApiError::bad_request(format!(
+                    "duracion_segundos debe estar entre 1 y {}",
+                    MAX_DURACION_EFIMERO_SEGUNDOS
+                )));
+            }
+            ahora + chrono::Duration::seconds(segundos)
+        }
+        (Some(texto), None) => {
+            let fecha = parsear_fecha(texto.trim()).ok_or_else(|| {
+                ApiError::bad_request(
+                    "expira_en debe ser ISO 8601, p. ej. 2026-12-31T20:00:00Z",
+                )
+            })?;
+            if fecha <= ahora {
+                return Err(ApiError::bad_request(
+                    "expira_en debe ser un instante futuro (o usa duracion_segundos)",
+                ));
+            }
+            if fecha > limite {
+                return Err(ApiError::bad_request(
+                    "expira_en no puede estar a más de 365 días",
+                ));
+            }
+            fecha
+        }
+    };
+    Ok(Some(fecha.to_rfc3339_opts(SecondsFormat::Millis, true)))
+}
+
+/// ¿Es un nombre de blob seguro para unir a `uploads/`? Los generamos
+/// nosotros (hex + `.bin`) y viven en la BD, pero ni al servir ni al
+/// borrar un blob se confía en que la BD no fue tocada a mano.
+fn es_nombre_disco_seguro(nombre: &str) -> bool {
+    !nombre.is_empty()
+        && !nombre.contains('/')
+        && !nombre.contains('\\')
+        && !nombre.contains("..")
 }
 
 fn validar_nombre(nombre: &str) -> ApiResult<String> {
@@ -1373,14 +1455,20 @@ async fn miembros_sala(
 
 /// Envía un mensaje de texto cifrado a una sala. Las copias deben ser
 /// exactamente para los miembros actuales (autor incluido, con copia
-/// para sí mismo). Devuelve la vista del autor y difunde a cada
-/// destinatario su copia por WS.
+/// para sí mismo). El plaintext puede ser lo que el cliente quiera
+/// (texto, ubicación…): el servidor solo ve ciphertext. Con
+/// `expira_en`/`duracion_segundos` el mensaje es efímero. Devuelve la
+/// vista del autor y difunde a cada destinatario su copia por WS.
 async fn enviar_mensaje_sala(
     State(state): State<AppState>,
     AuthUser(usuario): AuthUser,
     Path(sala_id): Path<i64>,
     Json(entrada): Json<EnviarCopias>,
 ) -> ApiResult<Json<MensajeCifrado>> {
+    let expira_en = resolver_expiracion(
+        entrada.expira_en.as_deref(),
+        entrada.duracion_segundos,
+    )?;
     let mensaje = {
         let db = state.db();
         exigir_miembro(&db, sala_id, usuario.id)?;
@@ -1398,6 +1486,7 @@ async fn enviar_mensaje_sala(
             "texto",
             None,
             &entrada.copias,
+            expira_en.as_deref(),
         )?
     };
     state.difundir_mensaje(&mensaje, &entrada.copias);
@@ -1405,7 +1494,7 @@ async fn enviar_mensaje_sala(
 }
 
 /// Envía un DM cifrado. Exige amistad aceptada y copias exactamente para
-/// {autor, amigo}.
+/// {autor, amigo}. Efímero igual que en sala, con los mismos campos.
 async fn enviar_mensaje_dm(
     State(state): State<AppState>,
     AuthUser(usuario): AuthUser,
@@ -1415,6 +1504,10 @@ async fn enviar_mensaje_dm(
     if otro_id == usuario.id {
         return Err(ApiError::bad_request("no puedes enviarte mensajes a ti mismo"));
     }
+    let expira_en = resolver_expiracion(
+        entrada.expira_en.as_deref(),
+        entrada.duracion_segundos,
+    )?;
     let mensaje = {
         let db = state.db();
         obtener_otro_usuario(&db, otro_id, true)?;
@@ -1432,29 +1525,36 @@ async fn enviar_mensaje_dm(
             "texto",
             None,
             &entrada.copias,
+            expira_en.as_deref(),
         )?
     };
     state.difundir_mensaje(&mensaje, &entrada.copias);
     Ok(Json(mensaje))
 }
 
-/// Historial de una sala: solo mensajes de los que tengo copia.
+/// Historial de una sala: solo mensajes de los que tengo copia y que
+/// no han expirado. Antes de servirlo se pasa la limpieza de
+/// expirados (borra copias/blob y avisa por WS); aun si esa limpieza
+/// fallara, la consulta filtra los vencidos y nunca los devuelve.
 async fn historial_mensajes_sala(
     State(state): State<AppState>,
     AuthUser(usuario): AuthUser,
     Path(sala_id): Path<i64>,
 ) -> ApiResult<Json<Vec<MensajeCifrado>>> {
+    limpiar_expirados(&state).await;
     let db = state.db();
     exigir_miembro(&db, sala_id, usuario.id)?;
     Ok(Json(db::mensajes_de_sala_para(&db, sala_id, usuario.id)?))
 }
 
-/// Historial DM con un amigo: solo mis copias. Exige amistad aceptada.
+/// Historial DM con un amigo: solo mis copias, sin expirados. Exige
+/// amistad aceptada. Limpieza previa igual que en sala.
 async fn historial_mensajes_dm(
     State(state): State<AppState>,
     AuthUser(usuario): AuthUser,
     Path(otro_id): Path<i64>,
 ) -> ApiResult<Json<Vec<MensajeCifrado>>> {
+    limpiar_expirados(&state).await;
     let db = state.db();
     obtener_otro_usuario(&db, otro_id, false)?;
     exigir_amistad(&db, usuario.id, otro_id)?;
@@ -1552,11 +1652,20 @@ fn destinatarios_para_archivo(
 
 /// Subida común de archivo cifrado (sala o DM). Multipart con:
 /// - campo `archivo`: el blob cifrado opaco (máx. 50 MB). El servidor no
-///   clasifica extensión ni content-type: en disco va con nombre
-///   aleatorio `.bin` y no se sirve por ninguna URL pública.
+///   clasifica extensión, nombre ni content-type del campo: foto,
+///   vídeo, nota de voz (audio), documento o lo que sea son el mismo
+///   blob opaco; en disco va con nombre aleatorio `.bin` y no se sirve
+///   por ninguna URL pública. Solo se valida tamaño (no vacío, ≤50 MB)
+///   y la autorización de la conversación.
 /// - campo `copias`: string JSON con el array de copias por destinatario
 ///   (el plaintext de cada copia lleva la clave del archivo, el mime,
-///   el nombre real, etc.; eso es asunto del cliente).
+///   el nombre real, la duración de la nota de voz, etc.; eso es
+///   asunto del cliente).
+/// - campos opcionales `expira_en` / `duracion_segundos` (texto, solo
+///   uno de los dos): hacen efímero el mensaje de archivo igual que
+///   uno de texto; al vencer se borran copias y blob. La duración
+///   cuenta desde que el servidor acepta la subida, no desde que
+///   empieza a llegar.
 /// Crea el mensaje tipo "archivo" con sus copias, difunde personalizado
 /// y devuelve la vista del autor.
 async fn subir_archivo_comun(
@@ -1608,6 +1717,8 @@ async fn procesar_subida_archivo(
     let ruta = state.uploads_dir.join(nombre_disco);
     let mut tamano_archivo: Option<u64> = None;
     let mut copias_json: Option<String> = None;
+    let mut expira_en_campo: Option<String> = None;
+    let mut duracion_campo: Option<String> = None;
 
     while let Some(mut campo) = multipart
         .next_field()
@@ -1667,6 +1778,26 @@ async fn procesar_subida_archivo(
                 }
                 copias_json = Some(texto);
             }
+            Some("expira_en") if expira_en_campo.is_none() => {
+                let texto = campo.text().await.map_err(|e| {
+                    ApiError::bad_request(format!("multipart inválido: {e}"))
+                })?;
+                if texto.len() > 64 {
+                    return Err(ApiError::bad_request("expira_en es demasiado largo"));
+                }
+                expira_en_campo = Some(texto);
+            }
+            Some("duracion_segundos") if duracion_campo.is_none() => {
+                let texto = campo.text().await.map_err(|e| {
+                    ApiError::bad_request(format!("multipart inválido: {e}"))
+                })?;
+                if texto.len() > 32 {
+                    return Err(ApiError::bad_request(
+                        "duracion_segundos es demasiado largo",
+                    ));
+                }
+                duracion_campo = Some(texto);
+            }
             _ => {
                 // Campo desconocido o repetido: se drena y se ignora.
                 loop {
@@ -1693,6 +1824,15 @@ async fn procesar_subida_archivo(
             "el campo \"copias\" debe ser un array JSON de {destinatario_id, iv, ciphertext}",
         )
     })?;
+    // Expiración opcional del mensaje de archivo (efímero). Se resuelve
+    // al aceptar la subida: la duración no corre mientras el blob llega.
+    let duracion_segundos: Option<i64> = match &duracion_campo {
+        Some(texto) => Some(texto.trim().parse().map_err(|_| {
+            ApiError::bad_request("duracion_segundos debe ser un entero de segundos")
+        })?),
+        None => None,
+    };
+    let expira_en = resolver_expiracion(expira_en_campo.as_deref(), duracion_segundos)?;
 
     let (sala_id, dm_para) = match destino {
         DestinoArchivo::Sala(sala_id) => (Some(sala_id), None),
@@ -1727,6 +1867,7 @@ async fn procesar_subida_archivo(
             "archivo",
             Some(archivo.id),
             &copias,
+            expira_en.as_deref(),
         ) {
             Ok(mensaje) => mensaje,
             Err(error) => {
@@ -1764,8 +1905,9 @@ async fn subir_archivo_dm(
 /// solo el autor o quien tiene copia del mensaje de ese archivo. Ser
 /// miembro de la sala NO basta (quien entró después no tiene copia ni
 /// la clave). Sin autorización se responde 404, igual que si no
-/// existiera, para no revelar qué ids hay. No existe ninguna ruta
-/// pública tipo `/archivos/{nombre}`.
+/// existiera, para no revelar qué ids hay; y lo mismo si el mensaje
+/// era efímero y ya venció, aunque el blob aún no se haya borrado
+/// físicamente. No existe ninguna ruta pública tipo `/archivos/{nombre}`.
 async fn descargar_archivo(
     State(state): State<AppState>,
     AuthUser(usuario): AuthUser,
@@ -1783,11 +1925,7 @@ async fn descargar_archivo(
 
     // Defensa en profundidad: el nombre viene de la BD (lo generamos
     // nosotros), pero jamás debe poder salir de uploads/.
-    let nombre_seguro = !nombre_disco.is_empty()
-        && !nombre_disco.contains('/')
-        && !nombre_disco.contains('\\')
-        && !nombre_disco.contains("..");
-    if !nombre_seguro {
+    if !es_nombre_disco_seguro(&nombre_disco) {
         return Err(ApiError::not_found("el archivo no existe"));
     }
     let ruta = state.uploads_dir.join(&nombre_disco);
@@ -2156,6 +2294,89 @@ fn procesar_mensaje_ws(state: &AppState, usuario: &Usuario, texto: &str) {
 }
 
 // ---------------------------------------------------------------------------
+// Mensajes efímeros: limpieza y aviso de borrado
+// ---------------------------------------------------------------------------
+
+/// Borra los mensajes efímeros vencidos (copias + mensaje en la BD vía
+/// `db::limpiar_mensajes_expirados`), elimina de disco el blob de los
+/// de archivo que ya no adjunta ningún mensaje, y avisa por WS a cada
+/// destinatario que tenía copia:
+/// `{tipo:"mensaje_expirado", mensaje_id, sala_id, dm_con, expira_en}`
+/// (`dm_con` recalculado para el receptor, como en `mensaje`).
+/// Quien esté desconectado no recibe el aviso, pero el historial ya
+/// no le devolverá el mensaje: la garantía no depende del WS.
+/// Un error de BD se registra y se sigue: historial y descarga
+/// filtran expirados aunque la limpieza física falle.
+async fn limpiar_expirados(state: &AppState) {
+    let borrados = {
+        let db = state.db();
+        match db::limpiar_mensajes_expirados(&db) {
+            Ok(borrados) => borrados,
+            Err(e) => {
+                eprintln!("limpieza de expirados: error de base de datos: {e}");
+                return;
+            }
+        }
+    };
+    if borrados.is_empty() {
+        return;
+    }
+    for mensaje in &borrados {
+        if let Some(nombre_disco) = &mensaje.nombre_disco {
+            if es_nombre_disco_seguro(nombre_disco) {
+                let ruta = state.uploads_dir.join(nombre_disco);
+                if let Err(e) = tokio::fs::remove_file(&ruta).await {
+                    // Que ya no esté (p. ej. disco efímero de Render)
+                    // no es un error: el objetivo era que no quedara.
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!(
+                            "limpieza de expirados: no se pudo borrar {}: {e}",
+                            ruta.display()
+                        );
+                    }
+                }
+            }
+        }
+        for destinatario_id in &mensaje.destinatarios {
+            let dm_con = mensaje.dm_para.map(|para| {
+                if mensaje.autor_id == *destinatario_id {
+                    para
+                } else {
+                    mensaje.autor_id
+                }
+            });
+            let payload = json!({
+                "tipo": "mensaje_expirado",
+                "mensaje_id": mensaje.id,
+                "sala_id": mensaje.sala_id,
+                "dm_con": dm_con,
+                "expira_en": mensaje.expira_en,
+            })
+            .to_string();
+            state.enviar_a_usuario(*destinatario_id, &payload);
+        }
+    }
+    println!(
+        "limpieza de expirados: {} mensaje(s) borrado(s)",
+        borrados.len()
+    );
+}
+
+/// Cada 30 segundos borra los efímeros vencidos y avisa por WS. El
+/// primer tick de `interval` es inmediato, así que también limpia al
+/// arrancar (además de la pasada explícita en `main` antes de
+/// escuchar). 30 s acota cuánto puede sobrevivir físicamente un blob
+/// vencido con el servidor en marcha; servirlo, nunca: historial y
+/// descarga filtran por expiración en la propia consulta.
+async fn tarea_limpieza_expirados(state: AppState) {
+    let mut intervalo = tokio::time::interval(Duration::from_secs(30));
+    loop {
+        intervalo.tick().await;
+        limpiar_expirados(&state).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Recordatorios de eventos
 // ---------------------------------------------------------------------------
 
@@ -2274,6 +2495,12 @@ async fn main() {
         admin_usuario,
     };
 
+    // Efímeros vencidos mientras el servidor estuvo apagado: se borran
+    // (copias y blobs) antes de aceptar la primera petición. Sin
+    // clientes WS aún, el aviso de borrado es un no-op; el historial
+    // filtrado es la garantía para quien reconecte.
+    limpiar_expirados(&state).await;
+    tokio::spawn(tarea_limpieza_expirados(state.clone()));
     tokio::spawn(tarea_recordatorios(state.clone()));
 
     // OJO: todos los parámetros de ruta se llaman {id} aunque en el

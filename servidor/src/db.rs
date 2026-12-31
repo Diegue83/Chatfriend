@@ -20,7 +20,15 @@
 //!   (`dm_para`), nunca a ambas.
 //! - `archivos` guarda en disco un blob cifrado opaco (sin extensión ni
 //!   tipo); la clave del archivo, su mime y su nombre real viajan dentro
-//!   del plaintext de cada copia del mensaje tipo "archivo".
+//!   del plaintext de cada copia del mensaje tipo "archivo". El servidor
+//!   no clasifica el blob: foto, vídeo, nota de voz (audio), documento o
+//!   cualquier otro archivo son el mismo blob opaco para él.
+//! - Mensajes efímeros: `mensajes.expira_en` (ISO 8601 UTC, `NULL` = sin
+//!   expiración) es un metadato por mensaje —todas sus copias comparten
+//!   la misma expiración— que el servidor sí ve y usa para borrar las
+//!   copias (y el blob, si ya no queda ningún mensaje que lo adjunte)
+//!   al vencer. El historial y la descarga nunca sirven expirados,
+//!   aunque la limpieza física aún no haya pasado.
 //! - `usuarios.clave_publica` es la clave pública (JWK en JSON, como
 //!   string opaco) que cada cliente publica para que los demás le cifren.
 //!   La clave privada nunca sale del dispositivo del usuario.
@@ -86,7 +94,7 @@
 //! - La cadena de conexión vendría de `DATABASE_URL` (Render la inyecta)
 //!   en vez de `DATABASE_PATH`.
 
-use chrono::Utc;
+use chrono::{SecondsFormat, Utc};
 use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -109,6 +117,14 @@ pub fn generar_codigo_aleatorio(longitud: usize) -> String {
 
 fn ahora_iso() -> String {
     Utc::now().to_rfc3339()
+}
+
+/// Ahora en UTC con formato canónico fijo (`2026-12-30T20:00:00.000Z`).
+/// `expira_en` se guarda siempre así (ver `main.rs`), de modo que
+/// comparar expiraciones como texto en SQL coincide con compararlas
+/// como instantes: mismo ancho, misma zona, milisegundos siempre.
+fn ahora_iso_utc() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -166,6 +182,27 @@ pub struct MensajeCifrado {
     pub iv: String,
     pub ciphertext: String,
     pub creado_en: String,
+    /// Mensaje efímero: instante UTC (ISO 8601) en que el servidor lo
+    /// borra; `null` si no expira. Viaja también por WS para que el
+    /// cliente lo oculte a tiempo sin esperar al aviso de borrado.
+    pub expira_en: Option<String>,
+}
+
+/// Un mensaje expirado recién borrado por la limpieza (uso interno:
+/// `main.rs` borra el blob `nombre_disco` si viene con valor y avisa
+/// por WS a cada destinatario que tenía copia).
+#[derive(Clone)]
+pub struct MensajeExpirado {
+    pub id: i64,
+    pub sala_id: Option<i64>,
+    pub dm_para: Option<i64>,
+    pub autor_id: i64,
+    /// Destinatarios que tenían copia (a quienes avisar del borrado).
+    pub destinatarios: Vec<i64>,
+    /// Blob a borrar de disco; `None` si no había archivo o si otro
+    /// mensaje aún no expirado sigue adjuntando el mismo archivo.
+    pub nombre_disco: Option<String>,
+    pub expira_en: String,
 }
 
 /// Evento cifrado tal como lo ve UN destinatario (su copia). El servidor
@@ -432,7 +469,8 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
             autor_id   INTEGER NOT NULL REFERENCES usuarios(id),
             tipo       TEXT NOT NULL,
             archivo_id INTEGER REFERENCES archivos(id),
-            creado_en  TEXT NOT NULL
+            creado_en  TEXT NOT NULL,
+            expira_en  TEXT
         );
 
         CREATE TABLE IF NOT EXISTS copias_mensaje (
@@ -478,6 +516,20 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
         CREATE INDEX IF NOT EXISTS idx_copias_evento_destinatario
             ON copias_evento(destinatario_id);
         ",
+    )?;
+
+    // --- Mensajes efímeros: migración aditiva de `mensajes.expira_en`.
+    // Una BD ya en uso (p. ej. la de Render) gana la columna en NULL:
+    // los mensajes existentes simplemente no expiran y nadie pierde
+    // historial. El índice va después de la columna, no en el lote
+    // anterior, porque en una BD vieja la columna aún no existía ahí.
+    let columnas_mensajes = columnas_tabla(db, "mensajes")?;
+    if !columnas_mensajes.iter().any(|c| c == "expira_en") {
+        db.execute_batch("ALTER TABLE mensajes ADD COLUMN expira_en TEXT")?;
+    }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_mensajes_expira_en
+             ON mensajes(expira_en)",
     )
 }
 
@@ -1110,19 +1162,22 @@ fn mensaje_desde_fila(
         iv: row.get(7)?,
         ciphertext: row.get(8)?,
         creado_en: row.get(9)?,
+        expira_en: row.get(10)?,
     })
 }
 
 const SELECT_MENSAJE_CIFRADO: &str =
     "SELECT m.id, m.sala_id, m.dm_para, m.autor_id, u.nombre, m.tipo,
-            m.archivo_id, c.iv, c.ciphertext, m.creado_en
+            m.archivo_id, c.iv, c.ciphertext, m.creado_en, m.expira_en
        FROM mensajes m
        JOIN usuarios u ON u.id = m.autor_id
        JOIN copias_mensaje c ON c.mensaje_id = m.id";
 
 /// Inserta un mensaje cifrado con todas sus copias en una transacción y
 /// devuelve la vista del autor (su propia copia). `main.rs` ya validó que
-/// el conjunto de destinatarios es el exacto; aquí solo se guarda.
+/// el conjunto de destinatarios es el exacto y que `expira_en` (si viene)
+/// es un instante UTC futuro en formato canónico; aquí solo se guarda.
+/// La expiración es por mensaje: todas las copias vencen a la vez.
 pub fn insertar_mensaje_cifrado(
     db: &Connection,
     sala_id: Option<i64>,
@@ -1131,12 +1186,22 @@ pub fn insertar_mensaje_cifrado(
     tipo: &str,
     archivo_id: Option<i64>,
     copias: &[CopiaEntrada],
+    expira_en: Option<&str>,
 ) -> DbResult<MensajeCifrado> {
     let tx = db.unchecked_transaction()?;
     tx.execute(
-        "INSERT INTO mensajes (sala_id, dm_para, autor_id, tipo, archivo_id, creado_en)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![sala_id, dm_para, autor_id, tipo, archivo_id, ahora_iso()],
+        "INSERT INTO mensajes
+             (sala_id, dm_para, autor_id, tipo, archivo_id, creado_en, expira_en)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            sala_id,
+            dm_para,
+            autor_id,
+            tipo,
+            archivo_id,
+            ahora_iso(),
+            expira_en
+        ],
     )?;
     let mensaje_id = tx.last_insert_rowid();
     for copia in copias {
@@ -1153,7 +1218,9 @@ pub fn insertar_mensaje_cifrado(
 }
 
 /// Un mensaje tal como lo ve un destinatario; `None` si no tiene copia
-/// (p. ej. entró a la sala después de que se envió).
+/// (p. ej. entró a la sala después de que se envió). OJO: no filtra
+/// expirados —solo se usa para la vista del autor recién insertado—;
+/// para servir historial están las dos funciones siguientes, que sí.
 pub fn obtener_mensaje_para(
     db: &Connection,
     mensaje_id: i64,
@@ -1168,8 +1235,9 @@ pub fn obtener_mensaje_para(
 }
 
 /// Historial de una sala para un miembro: SOLO mensajes de los que tiene
-/// copia. Un miembro nuevo no ve lo anterior a su entrada, porque nadie
-/// cifró una copia para él.
+/// copia y que no han expirado. Un miembro nuevo no ve lo anterior a su
+/// entrada, porque nadie cifró una copia para él; y un efímero vencido
+/// no se devuelve aunque la limpieza física aún no lo haya borrado.
 pub fn mensajes_de_sala_para(
     db: &Connection,
     sala_id: i64,
@@ -1178,15 +1246,17 @@ pub fn mensajes_de_sala_para(
     let mut stmt = db.prepare(&format!(
         "{SELECT_MENSAJE_CIFRADO}
           WHERE m.sala_id = ?1 AND c.destinatario_id = ?2
+            AND (m.expira_en IS NULL OR m.expira_en > ?3)
           ORDER BY m.id ASC"
     ))?;
-    let filas = stmt.query_map(params![sala_id, usuario_id], |row| {
+    let filas = stmt.query_map(params![sala_id, usuario_id, ahora_iso_utc()], |row| {
         mensaje_desde_fila(row, usuario_id)
     })?;
     filas.collect()
 }
 
-/// Historial DM entre dos usuarios para uno de ellos (solo sus copias).
+/// Historial DM entre dos usuarios para uno de ellos (solo sus copias,
+/// sin expirados, igual que en sala).
 pub fn mensajes_dm_para(
     db: &Connection,
     usuario_id: i64,
@@ -1198,9 +1268,10 @@ pub fn mensajes_dm_para(
             AND ((m.autor_id = ?1 AND m.dm_para = ?2)
               OR (m.autor_id = ?2 AND m.dm_para = ?1))
             AND c.destinatario_id = ?1
+            AND (m.expira_en IS NULL OR m.expira_en > ?3)
           ORDER BY m.id ASC"
     ))?;
-    let filas = stmt.query_map(params![usuario_id, otro_id], |row| {
+    let filas = stmt.query_map(params![usuario_id, otro_id, ahora_iso_utc()], |row| {
         mensaje_desde_fila(row, usuario_id)
     })?;
     filas.collect()
@@ -1250,7 +1321,9 @@ pub fn obtener_archivo(db: &Connection, archivo_id: i64) -> DbResult<Option<Arch
 }
 
 /// ¿Puede este usuario descargar el archivo? Solo si es el autor o si
-/// tiene copia del mensaje que lo adjunta. Ser miembro de la sala NO
+/// tiene copia del mensaje que lo adjunta, y ese mensaje no ha
+/// expirado: un efímero vencido no se descarga aunque la limpieza
+/// física aún no haya borrado el blob. Ser miembro de la sala NO
 /// basta: quien entró después no recibió copia (ni la clave del archivo).
 pub fn usuario_puede_descargar(
     db: &Connection,
@@ -1259,14 +1332,15 @@ pub fn usuario_puede_descargar(
 ) -> DbResult<bool> {
     db.query_row(
         "SELECT EXISTS(
-             SELECT 1 FROM archivos a
-              WHERE a.id = ?1
+             SELECT 1 FROM mensajes m
+               JOIN archivos a ON a.id = m.archivo_id
+              WHERE m.archivo_id = ?1
+                AND (m.expira_en IS NULL OR m.expira_en > ?3)
                 AND (a.autor_id = ?2
-                     OR EXISTS(SELECT 1 FROM mensajes m
-                                JOIN copias_mensaje c ON c.mensaje_id = m.id
-                               WHERE m.archivo_id = a.id
-                                 AND c.destinatario_id = ?2)))",
-        params![archivo_id, usuario_id],
+                     OR EXISTS(SELECT 1 FROM copias_mensaje c
+                                WHERE c.mensaje_id = m.id
+                                  AND c.destinatario_id = ?2)))",
+        params![archivo_id, usuario_id, ahora_iso_utc()],
         |row| row.get::<_, bool>(0),
     )
 }
@@ -1276,6 +1350,96 @@ pub fn usuario_puede_descargar(
 pub fn borrar_archivo(db: &Connection, archivo_id: i64) -> DbResult<()> {
     db.execute("DELETE FROM archivos WHERE id = ?1", params![archivo_id])?;
     Ok(())
+}
+
+/// Borra físicamente los mensajes efímeros ya vencidos: sus copias y
+/// la fila del mensaje, y el registro del archivo adjunto si ya no
+/// queda ningún mensaje que lo adjunte (en el flujo normal es 1 a 1,
+/// pero no se asume). Devuelve lo borrado para que `main.rs` elimine
+/// los blobs de disco y avise por WS a quienes tenían copia.
+///
+/// En lotes de 500 para no retener la conexión si hay un atraso grande
+/// (p. ej. tras un apagado largo): la tarea periódica sigue drenando
+/// en las siguientes pasadas. El historial y la descarga filtran
+/// expirados por su cuenta, así que este loteo nunca sirve un vencido.
+pub fn limpiar_mensajes_expirados(db: &Connection) -> DbResult<Vec<MensajeExpirado>> {
+    let tx = db.unchecked_transaction()?;
+    // (id, sala_id, dm_para, autor_id, expira_en, archivo_id, nombre_disco)
+    let vencidos: Vec<(
+        i64,
+        Option<i64>,
+        Option<i64>,
+        i64,
+        String,
+        Option<i64>,
+        Option<String>,
+    )> = {
+        let mut stmt = tx.prepare(
+            "SELECT m.id, m.sala_id, m.dm_para, m.autor_id, m.expira_en,
+                    m.archivo_id, a.nombre_disco
+               FROM mensajes m
+               LEFT JOIN archivos a ON a.id = m.archivo_id
+              WHERE m.expira_en IS NOT NULL AND m.expira_en <= ?1
+              ORDER BY m.expira_en ASC, m.id ASC
+              LIMIT 500",
+        )?;
+        let filas = stmt.query_map(params![ahora_iso_utc()], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })?;
+        filas.collect::<DbResult<Vec<_>>>()?
+    };
+
+    let mut borrados = Vec::new();
+    for (id, sala_id, dm_para, autor_id, expira_en, archivo_id, nombre_disco) in vencidos {
+        // A quién avisar: los destinatarios con copia, antes de borrarla.
+        let destinatarios: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT destinatario_id FROM copias_mensaje WHERE mensaje_id = ?1",
+            )?;
+            let filas = stmt.query_map(params![id], |row| row.get::<_, i64>(0))?;
+            filas.collect::<DbResult<Vec<i64>>>()?
+        };
+        tx.execute(
+            "DELETE FROM copias_mensaje WHERE mensaje_id = ?1",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM mensajes WHERE id = ?1", params![id])?;
+
+        // El blob solo muere si ningún mensaje restante lo adjunta.
+        let mut nombre_disco = nombre_disco;
+        if let Some(archivo_id) = archivo_id {
+            let quedan: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mensajes WHERE archivo_id = ?1)",
+                params![archivo_id],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if quedan {
+                nombre_disco = None;
+            } else {
+                tx.execute("DELETE FROM archivos WHERE id = ?1", params![archivo_id])?;
+            }
+        }
+
+        borrados.push(MensajeExpirado {
+            id,
+            sala_id,
+            dm_para,
+            autor_id,
+            destinatarios,
+            nombre_disco,
+            expira_en,
+        });
+    }
+    tx.commit()?;
+    Ok(borrados)
 }
 
 // ---------------------------------------------------------------------------
@@ -1476,10 +1640,11 @@ pub fn marcar_evento_avisado(db: &Connection, evento_id: i64) -> DbResult<()> {
 /// todos los grupos donde es miembro.
 ///
 /// La actividad es el `MAX(creado_en)` de los mensajes de esa
-/// conversación DE LOS QUE EL USUARIO TIENE COPIA: en un grupo al que
-/// entró tarde, la actividad anterior a su entrada no le concierne (ni
-/// la puede leer). `creado_en` es RFC 3339 en UTC, así que el orden
-/// lexicográfico coincide con el cronológico.
+/// conversación DE LOS QUE EL USUARIO TIENE COPIA y que no han
+/// expirado: en un grupo al que entró tarde, la actividad anterior a
+/// su entrada no le concierne (ni la puede leer), y un efímero vencido
+/// no debe seguir marcando actividad. `creado_en` es RFC 3339 en UTC,
+/// así que el orden lexicográfico coincide con el cronológico.
 pub fn conversaciones_de_usuario(
     db: &Connection,
     usuario_id: i64,
@@ -1496,6 +1661,7 @@ pub fn conversaciones_de_usuario(
                         WHERE m.sala_id IS NULL
                           AND ((m.autor_id = ?1 AND m.dm_para = u.id)
                             OR (m.autor_id = u.id AND m.dm_para = ?1))
+                          AND (m.expira_en IS NULL OR m.expira_en > ?2)
                       ) AS ultimo_mensaje_en
                  FROM amistades am
                  JOIN usuarios u
@@ -1512,6 +1678,7 @@ pub fn conversaciones_de_usuario(
                          JOIN copias_mensaje c
                            ON c.mensaje_id = m.id AND c.destinatario_id = ?1
                         WHERE m.sala_id = s.id
+                          AND (m.expira_en IS NULL OR m.expira_en > ?2)
                       ) AS ultimo_mensaje_en
                  FROM salas s
                  JOIN sala_miembros sm ON sm.sala_id = s.id
@@ -1521,7 +1688,7 @@ pub fn conversaciones_de_usuario(
                    ultimo_mensaje_en DESC,
                    nombre ASC",
     )?;
-    let filas = stmt.query_map(params![usuario_id], |row| {
+    let filas = stmt.query_map(params![usuario_id, ahora_iso_utc()], |row| {
         Ok(Conversacion {
             tipo: row.get(0)?,
             id: row.get(1)?,
