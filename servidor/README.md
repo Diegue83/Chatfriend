@@ -5,8 +5,10 @@ cuentas con acceso limitado, conversaciones privadas 1 a 1 entre amigos
 aceptados y chats grupales (salas), todo con **cifrado extremo a extremo
 (E2EE) por fan-out**: el cliente cifra una copia por destinatario y el
 servidor solo guarda y difunde `iv` + `ciphertext` opacos. Incluye
-archivos cifrados, eventos cifrados con recordatorio (en grupo o en DM)
-y señalización WebRTC para llamadas solo entre amigos.
+archivos cifrados, mensajes efímeros (con expiración que el servidor
+hace cumplir borrando copias y blob), eventos cifrados con
+recordatorio (en grupo o en DM) y señalización WebRTC para llamadas
+solo entre amigos.
 
 ## Modelo de seguridad
 
@@ -18,7 +20,12 @@ y señalización WebRTC para llamadas solo entre amigos.
 - El contenido, nombre, mime ni tipo de los archivos: en disco va un
   blob cifrado opaco con nombre aleatorio `.bin`. La clave del archivo
   y sus metadatos viajan dentro del plaintext de cada copia del mensaje
-  tipo `"archivo"`.
+  tipo `"archivo"`. El servidor no clasifica el blob ni valida
+  extensión/content-type: foto, vídeo, **nota de voz (audio)**,
+  **documento** o lo que sea son el mismo blob opaco (solo tamaño,
+  máx. 50 MB, y autorización). Igual con el plaintext de un mensaje
+  `"texto"`: puede llevar texto, una **ubicación**, etc.; el servidor
+  solo ve ciphertext.
 - El título ni la descripción de los eventos: van cifrados en
   `copias_evento`. El servidor solo usa `fecha_hora` y la conversación
   para disparar el recordatorio.
@@ -30,7 +37,8 @@ y señalización WebRTC para llamadas solo entre amigos.
 
 Nombres de usuario y de sala, códigos públicos e invitaciones, quién es
 amigo de quién, quién pertenece a qué sala, quién escribió a quién y
-cuándo, fechas/horas de eventos, tamaños de archivo, claves públicas y
+cuándo, cuándo expira un mensaje efímero, fechas/horas de eventos,
+tamaños de archivo, claves públicas y
 **la foto de perfil** (JPEG sin cifrar E2EE, solo servida al propio
 usuario y a amigos aceptados).
 Es decir: el contenido está cifrado, pero el grafo social y los tiempos
@@ -59,6 +67,11 @@ no. Tenlo en cuenta antes de desplegarlo en un hosting ajeno.
 - **Archivos sin URLs públicas**: no existe `/archivos/{nombre}`. La
   descarga exige Bearer y ser el autor o tener copia del mensaje que
   adjunta el archivo; si no, 404 (igual que si no existiera).
+- **Efímeros que expiran de verdad en el servidor**: vencido el plazo,
+  el historial nunca devuelve el mensaje y su archivo responde `404`,
+  aunque la limpieza física (copias + blob) aún no haya pasado; la
+  limpieza corre al arrancar, cada 30 s y al servir historial, y avisa
+  por WS con `mensaje_expirado` a quien tenía copia.
 - **Solo amigos**: DM, eventos en DM, llamadas (`senal`) y presencia
   (verse en línea) exigen amistad aceptada. Compartir sala no basta
   para llamarse ni para saber si el otro está conectado: la presencia
@@ -78,6 +91,12 @@ no. Tenlo en cuenta antes de desplegarlo en un hosting ajeno.
   pero el servidor ve IPs y metadatos de la llamada.
 - Las sesiones no caducan y no hay endpoint de logout.
 - CORS permisivo para desarrollo.
+- **Efímero ≠ imposible de conservar**: el servidor borra sus copias y
+  el blob al vencer, pero no puede borrar lo que un cliente ya
+  descifró, cacheó, capturó o reenvió antes. Y el borrado físico puede
+  tardar hasta el siguiente ciclo de limpieza (30 s con el servidor en
+  marcha; si está apagado, hasta que arranque): en ese intervalo el
+  ciphertext/blob sigue en disco/BD, aunque ya no se sirve a nadie.
 
 ## Ejecutar
 
@@ -117,10 +136,14 @@ Escucha en `0.0.0.0:$PORT` (Render inyecta `PORT`; sin esa variable usa
 // MensajeCifrado: siempre lleva MI copia (iv/ciphertext propios).
 // En grupo: sala_id con valor, dm_con null. En DM: sala_id null,
 // dm_con = id del otro usuario desde mi punto de vista.
+// expira_en: null si no es efímero; si lo es, instante UTC en que el
+// servidor lo borra (el cliente debería ocultarlo entonces sin
+// esperar al aviso WS).
 { "id": 10, "sala_id": 1, "dm_con": null, "autor_id": 2,
   "autor_nombre": "Ana", "tipo": "texto" | "archivo",
   "archivo_id": null, "iv": "<base64>", "ciphertext": "<base64>",
-  "creado_en": "2026-12-30T20:00:00+00:00" }
+  "creado_en": "2026-12-30T20:00:00+00:00",
+  "expira_en": null | "2026-12-31T20:00:00.000Z" }
 
 // EventoCifrado: igual, con mi copia; sala_id/dm_con según conversación.
 { "id": 3, "sala_id": null, "dm_con": 2,
@@ -234,7 +257,8 @@ en español. Salvo el registro (201), las respuestas de éxito son 200.
   En DM, `id` es el `usuario_id` del amigo; en grupo, el `sala_id`.
   Incluye DM con todos los amigos aceptados aunque aún no haya mensajes
   (`ultimo_mensaje_en: null`, al final) y todos los grupos donde soy
-  miembro. La actividad es el último mensaje del que tengo copia.
+  miembro. La actividad es el último mensaje del que tengo copia y
+  que no ha expirado.
 
 ### Salas (grupos)
 
@@ -251,31 +275,73 @@ en español. Salvo el registro (201), las respuestas de éxito son 200.
 
 ### Mensajes cifrados
 
-- `POST /api/salas/{id}/mensajes {copias:[Copia]}` → `MensajeCifrado`
-  con mi copia. Exige ser miembro y que los destinatarios sean
-  exactamente los miembros actuales (yo incluido). Difunde por WS a
-  cada destinatario su copia: `{tipo:"mensaje", mensaje}`.
-- `POST /api/dm/{usuario_id}/mensajes {copias:[Copia]}` → igual, pero
-  exige amistad aceptada y destinatarios exactamente `{yo, amigo}`.
+- `POST /api/salas/{id}/mensajes {copias:[Copia], expira_en?,
+  duracion_segundos?}` → `MensajeCifrado` con mi copia. Exige ser
+  miembro y que los destinatarios sean exactamente los miembros
+  actuales (yo incluido). Difunde por WS a cada destinatario su copia:
+  `{tipo:"mensaje", mensaje}` (el `mensaje` lleva `expira_en`).
+- `POST /api/dm/{usuario_id}/mensajes {copias:[Copia], expira_en?,
+  duracion_segundos?}` → igual, pero exige amistad aceptada y
+  destinatarios exactamente `{yo, amigo}`.
 - `GET /api/salas/{id}/mensajes` → `[MensajeCifrado]` solo con mi
-  copia, en orden de envío. Solo miembros (`403` si no, `404` si la
-  sala no existe).
+  copia, en orden de envío, **sin mensajes expirados**. Solo miembros
+  (`403` si no, `404` si la sala no existe).
 - `GET /api/dm/{usuario_id}/mensajes` → `[MensajeCifrado]` del DM, solo
-  mis copias. Exige amistad aceptada.
+  mis copias, sin expirados. Exige amistad aceptada.
+
+#### Mensajes efímeros (expiración)
+
+Opcional en los dos POST de mensajes y en los dos de archivos (abajo).
+Se manda **solo uno** de los dos campos, o ninguno (sin expiración,
+como siempre: los clientes actuales no notan cambio):
+
+- `duracion_segundos` (entero, **recomendado**): segundos de vida desde
+  que el servidor acepta el mensaje —manda el reloj del servidor, no
+  el del cliente—. En JSON va como número; en multipart, como campo de
+  texto. Rango: 1 a 31 536 000 (365 días).
+- `expira_en` (string ISO 8601): instante futuro de borrado, p. ej.
+  `"2026-12-31T20:00:00Z"` (con zona, `...-06:00`, también vale; se
+  normaliza a UTC). Máximo 365 días en el futuro.
+
+Mandar ambos, una duración fuera de rango o un `expira_en` pasado o
+inválido → `400`. La expiración es **por mensaje**: todas las copias
+vencen a la vez. El `MensajeCifrado` devuelto y difundido trae
+`expira_en` ya normalizado (`"2026-12-31T20:00:00.000Z"` o `null`),
+para que el cliente programe ocultarlo.
+
+Al vencer: el historial deja de devolverlo y `GET /api/archivos/{id}`
+responde `404` de inmediato (filtro en la propia consulta); la
+limpieza física —borrar copias, fila del mensaje y, si ya ningún
+mensaje adjunta ese archivo, su registro y su blob de disco— corre al
+arrancar el servidor, cada 30 s y antes de servir un historial, y
+avisa por WS a cada destinatario que tenía copia con
+`{tipo:"mensaje_expirado", mensaje_id, sala_id, dm_con, expira_en}`
+(`dm_con` desde el punto de vista del receptor; `null` en grupo).
+Quien esté desconectado no recibe el aviso, pero al reconectar el
+historial ya no trae el mensaje. `ultimo_mensaje_en` de
+`GET /api/conversaciones` tampoco cuenta expirados.
 
 ### Archivos cifrados
 
 - `POST /api/salas/{id}/archivos` y `POST /api/dm/{usuario_id}/archivos`
   multipart con campo `archivo` (blob cifrado, máx. 50 MB, `413` si se
-  pasa; vacío → `400`) y campo `copias` (string JSON con el array de
-  copias; su plaintext lleva la clave del archivo, mime, nombre, etc.).
-  Mismas reglas de membresía/amistad y fan-out exacto que los mensajes.
-  Crea el mensaje tipo `"archivo"`, difunde personalizado y devuelve mi
-  `MensajeCifrado` (con `archivo_id`).
+  pasa; vacío → `400`), campo `copias` (string JSON con el array de
+  copias; su plaintext lleva la clave del archivo, mime, nombre, etc.)
+  y, opcionalmente, campo de texto `expira_en` **o**
+  `duracion_segundos` para hacerlo efímero (mismas reglas que en
+  mensajes; la duración cuenta desde que el servidor acepta la
+  subida). El servidor **no valida tipo**: foto, vídeo, nota de voz
+  (audio), documento o cualquier blob vale igual —no mira extensión,
+  nombre ni content-type del campo—; la clase real y sus metadatos
+  (mime, duración de la nota de voz…) viajan en el plaintext de las
+  copias. Mismas reglas de membresía/amistad y fan-out exacto que los
+  mensajes. Crea el mensaje tipo `"archivo"`, difunde personalizado y
+  devuelve mi `MensajeCifrado` (con `archivo_id` y `expira_en`).
 - `GET /api/archivos/{id}` con Bearer obligatorio → el blob cifrado
   como `application/octet-stream` con `Cache-Control: no-store`. Solo
-  si soy el autor o tengo copia del mensaje de ese archivo; si no,
-  `404`. No hay ninguna ruta pública de archivos.
+  si soy el autor o tengo copia del mensaje de ese archivo **y ese
+  mensaje no ha expirado**; si no, `404`. No hay ninguna ruta pública
+  de archivos.
 
 ### Eventos cifrados
 
@@ -316,7 +382,13 @@ Salientes (del servidor):
 
 - `{tipo:"mensaje", mensaje:MensajeCifrado}` con **mi** copia, al
   enviarse un mensaje/archivo en una conversación mía (también como eco
-  de los míos).
+  de los míos). Si es efímero, `mensaje.expira_en` trae cuándo vence.
+- `{tipo:"mensaje_expirado", mensaje_id, sala_id, dm_con, expira_en}`
+  cuando un mensaje efímero del que tenía copia vence y el servidor lo
+  borra: el cliente debe quitarlo de pantalla/caché. `sala_id` con
+  valor y `dm_con` null en grupo; al revés en DM. Es un aviso, no la
+  garantía: si estabas desconectado no llega, pero el historial ya no
+  devuelve el mensaje.
 - `{tipo:"presencia", sala_id, usuarios:[{id,nombre}]}` con los
   miembros conectados **que son mis amigos**, más yo. Cada receptor
   recibe una lista distinta. Se difunde al entrar a la sala y cuando
@@ -351,6 +423,9 @@ prototipo y la adapta:
   nace en NULL y nadie pierde su cuenta. A cada usuario existente se le genera un
   `codigo_publico` único, quedan como `aprobado` y el primero (menor
   id) queda admin.
+- `mensajes` gana `expira_en` (mensajes efímeros) si falta: migración
+  aditiva compatible con una BD ya en uso (p. ej. la de Render); la
+  columna nace en NULL, es decir, los mensajes existentes no expiran.
 - Las tablas viejas `mensajes`/`eventos` guardaban texto plano: si se
   detectan, **se eliminan con su historial en claro** y se crean las
   nuevas cifradas (`mensajes` + `copias_mensaje`, `eventos` +
