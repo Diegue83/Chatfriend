@@ -334,7 +334,7 @@ misma llave fija. Para publicar una versión nueva:
 3. Sube el APK a un lugar descargable con enlace directo: un GitHub
    Release público, o cualquier hosting de archivos. El repo es
    privado, así que el enlace debe ser accesible sin iniciar sesión.
-4. En Render, actualiza las variables `VERSION_APP` (ej. `0.3.0`),
+4. En Render, actualiza las variables `VERSION_APP` (ej. `0.4.0`),
    `URL_APK` (enlace directo al APK) y `NOTAS_VERSION` (qué cambió,
    en una línea). Al guardar, Render redespliega el servidor.
 5. Tus amigos verán el aviso al abrir la app. Sin `URL_APK` o con la
