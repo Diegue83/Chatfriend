@@ -180,8 +180,16 @@ El artefacto se llama `chatfriend-apk-release`.
   comandos Tauri `start_call_service`/`stop_call_service`, pero esos comandos
   Rust solo loguean: falta el puente Rust→Kotlin (plugin Tauri propio o JNI).
   Detalle en los comentarios de `src-tauri/src/lib.rs` y del propio `.kt`.
-- **TURN**: solo hay STUN; entre redes con NAT simétrico/CGNAT la llamada
-  puede no conectar. Producción necesita coturn (comentado en `src/main.js`).
+- **TURN**: la app pide `GET /api/ice` antes de llamar (defecto: STUN
+  de Google + TURN público de OpenRelay, solo pruebas). Para uso serio,
+  coturn propio en `ICE_SERVERS_JSON` de Render.
+- **Notificaciones sin FCM**: con la app viva (abierta o en segundo
+  plano sin que Android la mate) avisa con el plugin de notificaciones
+  de Tauri. Con la app cerrada no llega nada sin FCM; la solución real
+  es el servicio persistente de la versión Kotlin.
+- **Sin internet**: con sesión guardada se entra directo; conversaciones,
+  amigos y últimos mensajes descifrados se ven desde la caché local, y
+  los mensajes escritos offline se encolan y se envían al reconectar.
 - **CSP desactivada** (`"csp": null` en `tauri.conf.json`): necesario porque
   el servidor es configurable en tiempo de ejecución (http/ws arbitrarios).
   Si el servidor queda fijo, conviene una CSP estricta.
