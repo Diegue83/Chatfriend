@@ -55,6 +55,11 @@
 // guarda en localStorage. Para cambiar de servidor se edita esta línea.
 const SERVIDOR = "https://chatfriend-vkob.onrender.com";
 
+// Versión de esta compilación. Debe coincidir con "version" en
+// app/src-tauri/tauri.conf.json: súbela en cada release o la
+// actualización automática no detectará la versión nueva.
+const VERSION_APP = "0.2.0";
+
 
 const LS = {
   token: "mensajeria.token",
@@ -229,24 +234,23 @@ function invalidarFotoPerfil(usuarioId) {
  * (cubre poner/cambiar/quitar foto) y al cerrar sesión.
  */
 function pintarIconoPerfilNav() {
-  const icono = $("nav-perfil-icono");
-  if (!icono) return;
+  const iconoNav = $("nav-perfil-icono");
+  if (!iconoNav) return;
   const usuario = estado.usuario;
   if (!usuario || !usuario.tiene_foto) {
-    icono.replaceChildren();
-    icono.replaceChildren(icono("account"));
+    iconoNav.replaceChildren(icono("account"));
     return;
   }
   const id = usuario.id;
   cargarFotoPerfil(id).then((url) => {
     // Si la sesión cambió mientras bajaba la foto, no pintar la vieja.
     if (!estado.usuario || estado.usuario.id !== id || !estado.usuario.tiene_foto) return;
-    if (!url) { icono.replaceChildren(); icono.replaceChildren(icono("account")); return; }
+    if (!url) { iconoNav.replaceChildren(icono("account")); return; }
     const img = document.createElement("img");
     img.className = "nav-foto";
     img.alt = "";
     img.src = url;
-    icono.replaceChildren(img);
+    iconoNav.replaceChildren(img);
   }).catch(() => {});
 }
 
@@ -536,6 +540,7 @@ async function entrarApp() {
   conectarWS();
   cambiarSeccion("chats");
   cargarAmigos(); // insignia de solicitudes + huellas
+  buscarActualizacion(false); // aviso si hay versión nueva, en silencio si falla
   if ("Notification" in window && Notification.permission === "default") {
     Notification.requestPermission().catch(() => {});
   }
@@ -590,6 +595,67 @@ async function comprobarEstado() {
 }
 
 // ───────────────────────── Perfil ─────────────────────────
+
+// ───────────────────── Actualización automática ─────────────────────
+// Consulta GET /api/version en el servidor. Si anuncia una versión
+// mayor con URL de descarga, ofrece bajar el APK en el navegador del
+// sistema; Android lo instala encima porque va firmado con la misma
+// llave. El chequeo al entrar es silencioso si algo falla; el botón
+// de Perfil avisa el resultado siempre.
+
+function compararVersiones(a, b) {
+  const pa = String(a).split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = String(b).split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d;
+  }
+  return 0;
+}
+
+async function buscarActualizacion(manual) {
+  const boton = $("btn-buscar-actualizacion");
+  if (manual && boton) boton.disabled = true;
+  try {
+    const r = await fetch(SERVIDOR + "/api/version");
+    if (!r.ok) throw new Error("El servidor respondió " + r.status + ".");
+    const datos = await r.json();
+    const hayNueva = datos && datos.version && datos.url_descarga &&
+      compararVersiones(datos.version, VERSION_APP) > 0;
+    if (hayNueva) {
+      mostrarAvisoActualizacion(datos);
+    } else if (manual) {
+      toast("Ya tienes la versión más reciente (" + VERSION_APP + ").");
+    }
+  } catch (e) {
+    if (manual) toast("No se pudo buscar actualización: " + e.message);
+  } finally {
+    if (manual && boton) boton.disabled = false;
+  }
+}
+
+function mostrarAvisoActualizacion(datos) {
+  const tarjeta = $("tarjeta-actualizacion");
+  if (!tarjeta) return;
+  $("actualizacion-texto").textContent =
+    "Hay una versión nueva: " + datos.version +
+    " (tienes la " + VERSION_APP + ")." +
+    (datos.notas ? " " + datos.notas : "");
+  const boton = $("btn-descargar-actualizacion");
+  boton.onclick = () => abrirEnNavegador(datos.url_descarga);
+  tarjeta.hidden = false;
+  toast("Hay una actualización disponible: versión " + datos.version + ".");
+}
+
+async function abrirEnNavegador(url) {
+  try {
+    const opener = window.__TAURI__ && window.__TAURI__.opener;
+    if (opener && opener.openUrl) { await opener.openUrl(url); return; }
+    throw new Error("sin plugin opener");
+  } catch (e) {
+    window.open(url, "_blank");
+  }
+}
 
 function pintarPerfil() {
   if (!estado.usuario) return;
@@ -2498,6 +2564,7 @@ function iniciar() {
   $("btn-comprobar-estado").addEventListener("click", comprobarEstado);
   $("btn-salir-espera").addEventListener("click", cerrarSesion);
   $("btn-salir").addEventListener("click", cerrarSesion);
+  $("btn-buscar-actualizacion").addEventListener("click", () => buscarActualizacion(true));
   document.querySelectorAll(".nav-btn").forEach((b) =>
     b.addEventListener("click", () => cambiarSeccion(b.dataset.seccion)));
   $("form-crear-grupo").addEventListener("submit", crearGrupo);
