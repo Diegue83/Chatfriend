@@ -58,7 +58,7 @@ const SERVIDOR = "https://chatfriend-vkob.onrender.com";
 // Versión de esta compilación. Debe coincidir con "version" en
 // app/src-tauri/tauri.conf.json: súbela en cada release o la
 // actualización automática no detectará la versión nueva.
-const VERSION_APP = "0.4.0";
+const VERSION_APP = "0.5.0";
 
 
 const LS = {
@@ -102,6 +102,8 @@ const estado = {
   conversacionesCargadas: false, // primera carga (skeleton hasta entonces)
   amigosCargados: false,
   adminCargado: false,
+  permisoDescarga: null, // {mi_permiso, todos, faltan, propietarios}
+  visorActual: null,     // {mensaje, plano} en el visor
 };
 
 const $ = (id) => document.getElementById(id);
@@ -567,16 +569,21 @@ async function api(ruta, opciones = {}) {
 }
 
 /** Baja un blob cifrado (GET /api/archivos/{id}) con el token. */
-async function bajarArchivoCifrado(archivoId) {
+async function bajarArchivoCifrado(archivoId, descargarFuera) {
   let resp;
   try {
-    resp = await fetch(estado.servidor + "/api/archivos/" + archivoId, {
+    resp = await fetch(estado.servidor + "/api/archivos/" + archivoId +
+      (descargarFuera ? "?descargar=1" : ""), {
       headers: { Authorization: "Bearer " + estado.token },
     });
   } catch {
     throw new Error("No se pudo conectar con el servidor.");
   }
-  if (!resp.ok) throw new Error("No se pudo bajar el archivo (error " + resp.status + ").");
+  if (!resp.ok) {
+    const datos = await resp.json().catch(() => null);
+    throw new Error((datos && datos.error) ||
+      ("No se pudo bajar el archivo (error " + resp.status + ")."));
+  }
   return resp.arrayBuffer();
 }
 
@@ -1058,6 +1065,7 @@ async function abrirEditorRecorte(archivo) {
     recorte.y = (lienzo.height - img.naturalHeight * recorte.base) / 2;
     $("recorte-zoom").value = "1";
     $("modal-recorte").hidden = false;
+    registrarCapa("recorte", () => { $("modal-recorte").hidden = true; });
     dibujarRecorte();
   } finally {
     // No revocar aún: la imagen cargada puede seguir usándola.
@@ -1103,6 +1111,7 @@ async function confirmarRecorte() {
       body: { foto_base64: btoa(binario) },
     });
     $("modal-recorte").hidden = true;
+    quitarCapa("recorte");
     recorte.img = null;
     guardarSesion();
     invalidarFotoPerfil(estado.usuario.id);
@@ -1146,6 +1155,7 @@ function conectarEditorRecorte() {
   });
   $("btn-cancelar-recorte").addEventListener("click", () => {
     $("modal-recorte").hidden = true;
+    quitarCapa("recorte");
     recorte.img = null;
   });
   $("btn-usar-recorte").addEventListener("click", confirmarRecorte);
@@ -1353,21 +1363,12 @@ function filaPersona(usuario, opciones = {}) {
   if (partesMini.length) {
     info.appendChild(el("div", "mini", partesMini.join(" · ")));
   }
+  // Huella: solo se avisa si la clave CAMBIÓ (lo único necesario).
   if (opciones.huella) {
     const registro = estado.registroClaves[usuario.id];
-    if (!usuario.clave_publica) {
+    if (registro && registro.cambioSinVerificar) {
       info.appendChild(el("div", "aviso-clave",
-        "Todavía no tiene clave de cifrado (no ha entrado en la app)."));
-    } else if (registro) {
-      info.appendChild(el("div", "huella-corta",
-        "Huella: " + registro.huellaActual.slice(0, 29) + "… " +
-        (registro.verificada ? "✓ verificada" : "(sin verificar)")));
-      if (registro.cambioSinVerificar) {
-        info.appendChild(el("div", "aviso-clave",
-          "Su clave de cifrado cambió desde la última vez. Puede ser un " +
-          "teléfono nuevo… o alguien suplantándolo. Verifica su huella por " +
-          "otro canal antes de confiar."));
-      }
+        "⚠ Su clave cambió. Verifica su huella en su perfil."));
     }
   }
   li.appendChild(info);
@@ -1419,10 +1420,6 @@ function pintarAmigos() {
     const btnLlamar = botonIcono("call", "Llamar", "pequeno", () => iniciarLlamada(amigo, null));
     btnLlamar.disabled = !amigo.en_linea || llamada.estado !== "libre";
     acciones.push(btnLlamar);
-    if (amigo.clave_publica && registro && !registro.verificada) {
-      acciones.push(botonIcono("check", "Marcar huella verificada", "pequeno", () =>
-        marcarHuellaVerificada(amigo.id, amigo.nombre)));
-    }
     acciones.push(boton("Eliminar", "fantasma pequeno", () => eliminarAmigo(amigo)));
     listaAmigos.appendChild(filaPersona(amigo, {
       enLinea: !!amigo.en_linea,
@@ -1868,6 +1865,7 @@ async function abrirSala(sala) {
   $("btn-copiar-codigo-sala").hidden = false;
   $("btn-llamar-dm").hidden = true;
   prepararVistaConversacion();
+  cargarPermisoDescarga();
   enviarWS({ tipo: "entrar_sala", sala_id: sala.id });
   // Miembros primero: sus claves públicas hacen falta para descifrar.
   await cargarMiembros();
@@ -1888,6 +1886,7 @@ async function abrirDM(amigo) {
     !!estado.usuario && amigo.id === estado.usuario.id;
   actualizarBotonLlamarDM();
   prepararVistaConversacion();
+  cargarPermisoDescarga();
   await registrarClaveVista(amigo);
   await Promise.all([cargarMensajes(), cargarEventos()]);
   $("input-texto").focus();
@@ -1931,10 +1930,11 @@ function volverAChats() {
 }
 
 function cambiarPanel(panel) {
-  for (const p of ["chat", "agenda", "llamadas"]) $("panel-" + p).hidden = p !== panel;
+  for (const p of ["chat", "agenda", "info", "llamadas"]) $("panel-" + p).hidden = p !== panel;
   document.querySelectorAll(".pestana").forEach((b) =>
     b.classList.toggle("activa", b.dataset.panel === panel));
   if (panel === "chat") bajarChat(false);
+  if (panel === "info") pintarInfoChat();
 }
 
 async function cargarMiembros() {
@@ -2110,6 +2110,12 @@ function pintarMensaje(mensaje, enVivo) {
       autor.appendChild(avatarDe(
         mensaje.autor_nombre, mensaje.autor_id, miembro && miembro.tiene_foto));
       autor.appendChild(el("span", null, mensaje.autor_nombre || "Alguien"));
+      if (miembro) {
+        autor.classList.add("autor-clicable");
+        autor.setAttribute("role", "button");
+        autor.title = "Ver perfil";
+        autor.addEventListener("click", () => abrirPerfilContacto(miembro));
+      }
       burbuja.appendChild(autor);
     }
 
@@ -2145,6 +2151,7 @@ function pintarMensaje(mensaje, enVivo) {
     } else if (mensaje.tipo === "archivo" || plano.tipo === "archivo") {
       if (plano.esSticker) burbuja.classList.add("burbuja-sticker");
       burbuja.appendChild(tarjetaArchivo(mensaje, plano));
+      if (plano.texto) burbuja.appendChild(el("div", "texto caption-archivo", plano.texto));
     } else {
       burbuja.appendChild(el("div", "texto", plano.texto || ""));
     }
@@ -2276,6 +2283,7 @@ async function enviarStickerEmoji(emoji) {
 }
 async function enviarStickerPropio(sticker) {
   $("panel-stickers").hidden = true;
+  quitarCapa("stickers");
   if (!estado.conversacion) return;
   if (!estado.enLinea || navigator.onLine === false) {
     toast("Sin conexión: los stickers de foto no se pueden encolar.");
@@ -2521,16 +2529,21 @@ function tarjetaArchivo(mensaje, plano) {
   info.appendChild(el("div", "titulo-archivo", plano.nombre || "Documento"));
   info.appendChild(el("div", "nombre-archivo", "Documento"));
   tarjeta.appendChild(info);
-  tarjeta.appendChild(boton("Descargar", "primario pequeno", async () => {
-    try {
-      toast("Descargando…");
-      const url = await urlArchivoEnMemoria(mensaje, plano);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = plano.nombre || "documento";
-      a.click();
-    } catch (e) { toast("No se pudo descargar: " + e.message); }
-  }));
+  const puedeDescargar = estado.permisoDescarga && estado.permisoDescarga.todos;
+  const btnDescargar = boton(
+    puedeDescargar ? "Descargar" : "Descarga no permitida",
+    "primario pequeno", async () => {
+      try {
+        toast("Descargando…");
+        const url = await urlArchivoDescargable(mensaje, plano);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = plano.nombre || "documento";
+        a.click();
+      } catch (e) { toast("No se pudo descargar: " + e.message); }
+    });
+  btnDescargar.disabled = !puedeDescargar;
+  tarjeta.appendChild(btnDescargar);
   return tarjeta;
 }
 
@@ -2606,10 +2619,15 @@ async function subirBlobCifrado(blob, nombre, mime, extra) {
     const destinatarios = await obtenerDestinatarios(conv);
     const { bytesCifrados, claveArchivoB64, ivArchivoB64 } =
       await Cripto.cifrarArchivo(await blob.arrayBuffer());
-    const expira = expiraEnNuevo();
+    const segundosEfimero = extra && extra.efimeroSegundos != null
+      ? extra.efimeroSegundos : estado.efimeroSegundos;
+    const expira = segundosEfimero
+      ? new Date(Date.now() + segundosEfimero * 1000).toISOString() : null;
+    const extraPlano = { ...(extra || {}) };
+    delete extraPlano.efimeroSegundos;
     const plano = {
       tipo: "archivo", mime, nombre, claveArchivoB64, ivArchivoB64,
-      ...(extra || {}),
+      ...extraPlano,
     };
     if (expira) plano.expira_en = expira;
     const copias = await Cripto.cifrarParaDestinatarios(
@@ -2618,7 +2636,7 @@ async function subirBlobCifrado(blob, nombre, mime, extra) {
     formData.append("archivo",
       new Blob([bytesCifrados], { type: "application/octet-stream" }), "cifrado.bin");
     formData.append("copias", JSON.stringify(copias));
-    if (expira) formData.append("duracion_segundos", String(estado.efimeroSegundos));
+    if (expira) formData.append("duracion_segundos", String(segundosEfimero));
     const mensaje = await api(rutaConversacion("archivos", conv), {
       method: "POST", body: formData,
     });
@@ -2640,8 +2658,7 @@ async function subirArchivo(evento) {
   const archivo = input.files && input.files[0];
   input.value = "";
   if (!archivo) return;
-  await subirBlobCifrado(archivo, archivo.name,
-    archivo.type || "application/octet-stream");
+  abrirPreviaArchivo(archivo); // selección -> previsualización -> enviar
 }
 
 async function compartirUbicacion() {
@@ -2747,13 +2764,18 @@ async function verArchivo(mensaje, plano, urlExistente) {
     nodo.addEventListener("contextmenu", (e) => e.preventDefault());
     media.appendChild(nodo);
     $("visor-titulo").textContent = plano.nombre || "Archivo";
+    estado.visorActual = { mensaje, plano };
+    $("btn-descargar-visor").hidden =
+      !(estado.permisoDescarga && estado.permisoDescarga.todos);
     $("visor").hidden = false;
+    registrarCapa("visor", cerrarVisor);
   } catch (e) {
     toast("No se pudo abrir: " + e.message);
   }
 }
 
 function cerrarVisor() {
+  quitarCapa("visor");
   const media = $("visor-media");
   const video = media.querySelector("video");
   if (video) video.pause();
@@ -2761,6 +2783,7 @@ function cerrarVisor() {
   // La URL puede ser la misma de la vista previa: no revocarla aquí,
   // se revoca al salir de la conversación (limpiarPreviews).
   estado.visorUrl = null;
+  estado.visorActual = null;
   $("visor").hidden = true;
 }
 
@@ -3084,7 +3107,18 @@ function crearPeerConnection() {
   };
   pc.onicecandidate = (ev) => {
     if (ev.candidate) {
+      const m = / typ (\w+)/.exec(ev.candidate.candidate || "");
+      if (m) registrarDiagnostico("Candidato local: " + m[1]);
       enviarSenal(llamada.parId, { clase: "ice", candidate: ev.candidate.toJSON() });
+    }
+  };
+  pc.onicecandidateerror = (ev) => {
+    registrarDiagnostico("Error ICE " + (ev.errorCode || "") + " " + (ev.url || ""));
+  };
+  pc.oniceconnectionstatechange = () => {
+    registrarDiagnostico("ICE: " + pc.iceConnectionState);
+    if (pc.iceConnectionState === "checking") {
+      $("llamada-estado").textContent = "Conectando…";
     }
   };
   pc.onconnectionstatechange = () => {
@@ -3097,17 +3131,38 @@ function crearPeerConnection() {
       // antes esto colgaba la llamada al instante. Gracia de 10 s.
       $("llamada-estado").textContent = "Reconectando…";
       clearTimeout(llamada.temporizadorDesconexion);
-      llamada.temporizadorDesconexion = setTimeout(() => {
+      llamada.temporizadorDesconexion = setTimeout(async () => {
         if (llamada.pc === pc && pc.connectionState !== "connected" &&
             llamada.estado === "en-curso") {
-          toast("La llamada se cortó.");
+          // Último intento: ICE restart (solo quien llamó re-oferta;
+          // el otro lado responde a la nueva oferta).
+          if (llamada.soyQuienLlama && !llamada.reinicioIntentado) {
+            llamada.reinicioIntentado = true;
+            registrarDiagnostico("ICE restart…");
+            try {
+              const oferta = await pc.createOffer({ iceRestart: true });
+              await pc.setLocalDescription(oferta);
+              enviarSenal(llamada.parId,
+                { clase: "offer", sdp: pc.localDescription.toJSON(), reinicio: true });
+              llamada.temporizadorDesconexion = setTimeout(() => {
+                if (llamada.pc === pc && pc.connectionState !== "connected") {
+                  toast("La llamada se cortó (red).");
+                  terminarLlamada(false);
+                }
+              }, 10000);
+              return;
+            } catch { /* cae al corte */ }
+          }
+          toast("La llamada se cortó (red).");
           terminarLlamada(false);
         }
       }, 10000);
     }
     if (["failed", "closed"].includes(pc.connectionState) &&
         llamada.estado === "en-curso") {
-      toast("No se pudo conectar la llamada.");
+      registrarDiagnostico("Conexión falló: " + pc.connectionState);
+      toast("No conectó: la red de alguno bloquea la llamada (NAT). " +
+        "Prueba con wifi o revisa el diagnóstico en Perfil.");
       terminarLlamada(false);
     }
   };
@@ -3133,12 +3188,16 @@ async function iniciarLlamada(usuario, salaId) {
   }
   try {
     llamada.streamLocal = await obtenerMicrofono();
-  } catch {
-    toast("No se pudo acceder al micrófono. Revisa el permiso.");
+  } catch (e) {
+    registrarDiagnostico("Micrófono: " + (e.name || e.message));
+    toast("Sin micrófono: revisa el permiso de micrófono de la app.");
     return;
   }
   llamada.iceServers = await obtenerIceServers();
   llamada.estado = "llamando";
+  llamada.soyQuienLlama = true;
+  llamada.reinicioIntentado = false;
+  registrarDiagnostico("Llamando a " + usuario.nombre);
   llamada.parId = usuario.id;
   llamada.parNombre = usuario.nombre;
   llamada.salaId = salaId != null ? salaId : null;
@@ -3187,6 +3246,9 @@ async function aceptarLlamada() {
   }
   llamada.iceServers = await obtenerIceServers();
   llamada.estado = "en-curso";
+  llamada.soyQuienLlama = false;
+  llamada.reinicioIntentado = false;
+  registrarDiagnostico("Aceptada, conectando…");
   mostrarPantallaLlamada("Conectando…");
   puenteServicioLlamada(true);
   armarTimeoutConexion();
@@ -3220,6 +3282,7 @@ async function manejarSenal({ de, de_nombre, sala_id, datos }) {
         const pc = crearPeerConnection();
         const oferta = await pc.createOffer();
         await pc.setLocalDescription(oferta);
+        registrarDiagnostico("Oferta enviada");
         enviarSenal(de, { clase: "offer", sdp: pc.localDescription.toJSON() });
       } catch {
         toast("No se pudo iniciar la llamada.");
@@ -3230,10 +3293,14 @@ async function manejarSenal({ de, de_nombre, sala_id, datos }) {
     case "offer": // aceptamos antes; respondemos con answer
       if (llamada.estado !== "en-curso" || de !== llamada.parId) return;
       try {
-        const pc = crearPeerConnection();
+        const pc = (datos.reinicio && llamada.pc) ? llamada.pc
+          : crearPeerConnection();
+        registrarDiagnostico(datos.reinicio ? "Oferta de reinicio recibida"
+          : "Oferta recibida");
         await pc.setRemoteDescription(datos.sdp);
         await aplicarCandidatosPendientes();
         const respuesta = await pc.createAnswer();
+        registrarDiagnostico("Respuesta enviada");
         await pc.setLocalDescription(respuesta);
         enviarSenal(de, { clase: "answer", sdp: pc.localDescription.toJSON() });
       } catch {
@@ -3281,7 +3348,9 @@ function armarTimeoutConexion() {
   clearTimeout(llamada.temporizadorConexion);
   llamada.temporizadorConexion = setTimeout(() => {
     if (llamada.estado === "en-curso" && !llamada.inicio) {
-      toast("La llamada no conectó. Revisa la conexión de ambos.");
+      registrarDiagnostico("Timeout sin conectar (30 s)");
+      toast("No conectó en 30 s: puede ser la red/NAT de alguno. " +
+        "Diagnóstico en Perfil.");
       terminarLlamada(true);
     }
   }, 30000);
@@ -3298,6 +3367,14 @@ function mostrarPantallaLlamada(textoEstado) {
 function llamadaConectada() {
   if (llamada.inicio) return;
   clearTimeout(llamada.temporizadorConexion);
+  registrarDiagnostico("Conectada ✓");
+  if (llamada.pc) {
+    parIceSeleccionado(llamada.pc).then((par) => {
+      if (par) registrarDiagnostico(
+        "Ruta: " + par.local + " ↔ " + par.remoto +
+        (par.local === "relay" || par.remoto === "relay" ? " (TURN)" : ""));
+    });
+  }
   llamada.inicio = Date.now();
   const pintarDuracion = () => {
     const seg = Math.floor((Date.now() - llamada.inicio) / 1000);
@@ -3339,10 +3416,434 @@ function limpiarLlamada() {
     temporizador: null, temporizadorConexion: null,
     temporizadorDesconexion: null, iceServers: null,
     inicio: null, intervaloDuracion: null,
+    soyQuienLlama: false, reinicioIntentado: false,
   });
   pintarPresencia();
   pintarAmigos();
   actualizarBotonLlamarDM();
+}
+
+
+// ───────────────── v0.5.0: capas, info, previa, apariencia ─────────────────
+
+// Botón atrás del SO: cierra capas (modales/paneles), luego sale de la
+// conversación, luego vuelve a Chats y solo en la raíz sale de la app.
+const capasAtras = [];
+function registrarCapa(nombre, cerrar) {
+  if (capasAtras.some((c) => c.nombre === nombre)) return;
+  capasAtras.push({ nombre, cerrar });
+  try { history.pushState({ capa: nombre }, ""); } catch { /* sin history */ }
+}
+function quitarCapa(nombre) {
+  const i = capasAtras.findIndex((c) => c.nombre === nombre);
+  if (i >= 0) capasAtras.splice(i, 1);
+}
+function cerrarCapa(nombre) {
+  const capa = capasAtras.find((c) => c.nombre === nombre);
+  quitarCapa(nombre);
+  if (capa) capa.cerrar();
+}
+window.addEventListener("popstate", () => {
+  const capa = capasAtras.pop();
+  if (capa) { capa.cerrar(); return; }
+  if (!$("vista-sala").hidden && estado.conversacion) {
+    volverAChats();
+    try { history.pushState({ base: true }, ""); } catch { /* */ }
+    return;
+  }
+  if (!$("vista-principal").hidden && estado.seccion !== "chats") {
+    cambiarSeccion("chats");
+    try { history.pushState({ base: true }, ""); } catch { /* */ }
+    return;
+  }
+  // Raíz: el siguiente atrás sale/minimiza (comportamiento del SO).
+});
+
+// ── Permiso de descarga (ambos propietarios) ──
+async function cargarPermisoDescarga() {
+  estado.permisoDescarga = null;
+  if (!estado.conversacion) return;
+  try {
+    estado.permisoDescarga =
+      await api(rutaConversacion("permiso-descarga"));
+  } catch { estado.permisoDescarga = null; }
+  pintarPermisoDescarga();
+}
+function pintarPermisoDescarga() {
+  const caja = $("descarga-estado");
+  const interruptor = $("descarga-mi-permiso");
+  if (!caja || !interruptor) return;
+  const p = estado.permisoDescarga;
+  if (!p) { caja.textContent = "Sin conexión."; interruptor.disabled = true; return; }
+  interruptor.disabled = false;
+  interruptor.checked = !!p.mi_permiso;
+  caja.textContent = p.todos
+    ? "Descarga: activada por todos."
+    : !p.mi_permiso
+      ? "Descarga: falta tu permiso."
+      : "Descarga: falta el permiso de " +
+        (p.faltan === 1 ? "la otra persona." : p.faltan + " personas.");
+}
+async function cambiarPermisoDescarga() {
+  if (!estado.conversacion) return;
+  try {
+    estado.permisoDescarga = await api(rutaConversacion("permiso-descarga"), {
+      method: "POST", body: { permitir: $("descarga-mi-permiso").checked },
+    });
+    toast(estado.permisoDescarga.todos
+      ? "Descarga activada para todos."
+      : "Tu permiso quedó guardado.");
+  } catch (e) { toast(e.message); }
+  pintarPermisoDescarga();
+}
+async function urlArchivoDescargable(mensaje, plano) {
+  const cifrado = await bajarArchivoCifrado(mensaje.archivo_id, true);
+  const claro = await Cripto.descifrarArchivo(
+    cifrado, plano.claveArchivoB64, plano.ivArchivoB64);
+  return URL.createObjectURL(
+    new Blob([claro], { type: plano.mime || "application/octet-stream" }));
+}
+async function descargarDesdeVisor() {
+  const actual = estado.visorActual;
+  if (!actual) return;
+  try {
+    toast("Descargando…");
+    const url = await urlArchivoDescargable(actual.mensaje, actual.plano);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = actual.plano.nombre || "archivo";
+    a.click();
+  } catch (e) { toast("No se pudo descargar: " + e.message); }
+}
+
+// ── Info del chat: perfil, miembros, multimedia ──
+let contactoActual = null;
+async function abrirPerfilContacto(usuario) {
+  if (!usuario) return;
+  contactoActual = usuario;
+  $("contacto-avatar").replaceChildren(
+    avatarDe(usuario.nombre, usuario.id, usuario.tiene_foto));
+  $("contacto-nombre").textContent = usuario.nombre || "";
+  const esAmigo = estado.amigosDatos.amigos.some((a) => a.id === usuario.id);
+  $("contacto-id").textContent =
+    esAmigo && usuario.codigo_publico ? usuario.codigo_publico : "";
+  let huella = "";
+  const registro = estado.registroClaves[usuario.id];
+  if (registro && registro.huellaActual) huella = registro.huellaActual;
+  else if (usuario.clave_publica) {
+    try { huella = await Cripto.huellaDeClavePublica(usuario.clave_publica); }
+    catch { huella = ""; }
+  }
+  $("contacto-huella").textContent = huella ? "Huella: " + huella : "";
+  $("btn-contacto-llamar").hidden =
+    !esAmigo || (estado.usuario && usuario.id === estado.usuario.id);
+  $("modal-perfil-contacto").hidden = false;
+  registrarCapa("perfil-contacto", () => {
+    $("modal-perfil-contacto").hidden = true;
+  });
+}
+function pintarInfoChat() {
+  const conv = estado.conversacion;
+  if (!conv) return;
+  const caja = $("info-perfil");
+  caja.replaceChildren();
+  if (conv.modo === "dm") {
+    const tarjeta = el("div", "tarjeta centrado");
+    tarjeta.appendChild(avatarDe(conv.amigo.nombre, conv.amigo.id, conv.amigo.tiene_foto));
+    tarjeta.appendChild(el("h3", null, conv.amigo.nombre));
+    const btn = boton("Ver perfil", "primario pequeno",
+      () => abrirPerfilContacto(conv.amigo));
+    tarjeta.appendChild(btn);
+    caja.appendChild(tarjeta);
+  } else {
+    caja.appendChild(el("h3", "seccion",
+      "Miembros (" + (conv.miembros || []).length + ")"));
+    const lista = el("ul", "lista-personas");
+    for (const miembro of conv.miembros || []) {
+      const fila = filaPersona(miembro, { foto: true });
+      fila.style.cursor = "pointer";
+      fila.title = "Ver perfil";
+      fila.addEventListener("click", () => abrirPerfilContacto(miembro));
+      lista.appendChild(fila);
+    }
+    caja.appendChild(lista);
+  }
+  pintarPermisoDescarga();
+  pintarMultimediaCompartida();
+}
+function pintarMultimediaCompartida() {
+  const conv = estado.conversacion;
+  const rejilla = $("rejilla-multimedia");
+  rejilla.replaceChildren();
+  if (!conv) return;
+  const cache = leerCache("mensajes", claveConvCache(conv)) || [];
+  const archivos = cache.filter((m) => m.archivo_id && m.plano_cache &&
+    m.plano_cache.tipo === "archivo" && !m.plano_cache.esSticker);
+  $("multimedia-vacia").hidden = archivos.length > 0;
+  for (const m of archivos.slice().reverse()) {
+    const plano = m.plano_cache;
+    const celda = el("button", "celda");
+    celda.type = "button";
+    const mime = plano.mime || "";
+    if (mime.startsWith("image/") || mime.startsWith("video/")) {
+      celda.appendChild(el("span", "spinner"));
+      urlArchivoEnMemoria(m, plano).then((url) => {
+        if (!celda.isConnected) return;
+        const nodo = document.createElement(
+          mime.startsWith("video/") ? "video" : "img");
+        nodo.src = url;
+        nodo.muted = true; nodo.playsInline = true; nodo.preload = "metadata";
+        celda.replaceChildren(nodo);
+      }).catch(() => celda.replaceChildren(el("span", "mini", "No se pudo cargar")));
+      celda.addEventListener("click", () => verArchivo(m, plano));
+    } else {
+      celda.classList.add("celda-doc");
+      celda.appendChild(icono(plano.esNotaVoz ? "mic" : "doc"));
+      celda.appendChild(el("span", null,
+        plano.esNotaVoz ? "Nota de voz" : (plano.nombre || "Documento")));
+      celda.addEventListener("click", () =>
+        toast("Ábrelo desde el mensaje en el chat."));
+    }
+    rejilla.appendChild(celda);
+  }
+}
+
+// ── Previsualización de archivo antes de enviar ──
+const previa = { archivo: null, url: null, rotacion: 0, cuadrado: false };
+function abrirPreviaArchivo(archivo) {
+  previa.archivo = archivo;
+  previa.rotacion = 0;
+  previa.cuadrado = false;
+  $("btn-previa-cuadrado").setAttribute("aria-pressed", "false");
+  if (previa.url) URL.revokeObjectURL(previa.url);
+  previa.url = URL.createObjectURL(archivo);
+  const mime = archivo.type || "";
+  const media = $("previa-media");
+  media.replaceChildren();
+  $("previa-titulo").textContent = archivo.name || "Enviar archivo";
+  $("previa-ajustes").hidden = !mime.startsWith("image/");
+  if (mime.startsWith("image/")) {
+    const img = document.createElement("img");
+    img.src = previa.url; img.alt = archivo.name || "Foto";
+    media.appendChild(img);
+  } else if (mime.startsWith("video/")) {
+    const video = document.createElement("video");
+    video.src = previa.url; video.controls = true; video.playsInline = true;
+    media.appendChild(video);
+  } else {
+    media.appendChild(el("div", "centrado",
+      (archivo.name || "Documento") + " · " +
+      Math.max(1, Math.round(archivo.size / 1024)) + " KB"));
+  }
+  $("previa-texto").value = "";
+  $("previa-efimero").value = String(estado.efimeroSegundos || 0);
+  $("modal-previa").hidden = false;
+  registrarCapa("previa", cerrarPreviaArchivo);
+}
+function cerrarPreviaArchivo() {
+  $("modal-previa").hidden = true;
+  quitarCapa("previa");
+  if (previa.url) URL.revokeObjectURL(previa.url);
+  previa.url = null;
+  previa.archivo = null;
+}
+async function procesarFotoPrevia(archivo) {
+  if (!previa.rotacion && !previa.cuadrado) return archivo;
+  const bitmap = await createImageBitmap(archivo);
+  const rot = ((previa.rotacion % 360) + 360) % 360;
+  const girado = rot === 90 || rot === 270;
+  let ancho = girado ? bitmap.height : bitmap.width;
+  let alto = girado ? bitmap.width : bitmap.height;
+  const lienzo = document.createElement("canvas");
+  lienzo.width = ancho; lienzo.height = alto;
+  const ctx = lienzo.getContext("2d");
+  ctx.translate(ancho / 2, alto / 2);
+  ctx.rotate(rot * Math.PI / 180);
+  ctx.drawImage(bitmap, -bitmap.width / 2, -bitmap.height / 2);
+  let salida = lienzo;
+  if (previa.cuadrado) {
+    const lado = Math.min(ancho, alto);
+    salida = document.createElement("canvas");
+    salida.width = lado; salida.height = lado;
+    salida.getContext("2d").drawImage(lienzo,
+      (ancho - lado) / 2, (alto - lado) / 2, lado, lado, 0, 0, lado, lado);
+  }
+  return new Promise((resolve) =>
+    salida.toBlob((b) => resolve(b || archivo), "image/jpeg", 0.9));
+}
+async function enviarPreviaArchivo() {
+  const archivo = previa.archivo;
+  if (!archivo) return;
+  const texto = $("previa-texto").value.trim();
+  const efimeroSegundos = Number($("previa-efimero").value || 0);
+  const restaurar = ponerCargando($("btn-enviar-previa"), "Enviando…");
+  try {
+    let blob = archivo;
+    let nombre = archivo.name;
+    let mime = archivo.type || "application/octet-stream";
+    if (mime.startsWith("image/") && (previa.rotacion || previa.cuadrado)) {
+      blob = await procesarFotoPrevia(archivo);
+      mime = "image/jpeg";
+      nombre = (nombre || "foto").replace(/\.[^.]+$/, "") + ".jpg";
+    }
+    cerrarPreviaArchivo();
+    await subirBlobCifrado(blob, nombre, mime,
+      { efimeroSegundos, ...(texto ? { texto } : {}) });
+  } catch (e) {
+    toast("No se pudo enviar: " + e.message);
+  } finally { restaurar(); }
+}
+
+// ── Apariencia: fondo, burbujas, transparencia, difuminado ──
+const FONDOS = ["", "#0f1115", "#14213d", "#1d2b1f", "#2b1d2e", "#33241a",
+  "linear-gradient(160deg,#1b2340,#0f1115)",
+  "linear-gradient(160deg,#123332,#0f1115)",
+  "linear-gradient(160deg,#3a1c40,#14101f)"];
+const COLORES_BURBUJA = ["#2b4a8f", "#1f6f5b", "#7a3b69", "#8f5a2b",
+  "#374151", "#1f232e", "#5b4a8f", "#8f2b3a"];
+function leerApariencia() {
+  try {
+    return JSON.parse(localStorage.getItem("chatfriends.apariencia") || "{}");
+  } catch { return {}; }
+}
+function guardarApariencia(a) {
+  try { localStorage.setItem("chatfriends.apariencia", JSON.stringify(a)); }
+  catch { toast("La foto de fondo es muy grande para guardarla."); }
+}
+function rgbaDe(hex, alfa) {
+  const n = parseInt(hex.slice(1), 16);
+  return "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," +
+    (n & 255) + "," + alfa + ")";
+}
+function aplicarApariencia() {
+  const a = leerApariencia();
+  const raiz = document.documentElement.style;
+  const fondo = a.fondoFoto
+    ? "url(" + a.fondoFoto + ")"
+    : a.fondo
+      ? (a.fondo.startsWith("linear") ? a.fondo : "linear-gradient(" + a.fondo + "," + a.fondo + ")")
+      : "none";
+  raiz.setProperty("--fondo-chat", fondo);
+  const alfa = 1 - (a.transparencia || 0) / 100;
+  raiz.setProperty("--burbuja-propia-bg",
+    rgbaDe(a.propia || "#2b4a8f", alfa));
+  raiz.setProperty("--burbuja-ajena-bg",
+    rgbaDe(a.ajena || "#1f232e", alfa));
+  raiz.setProperty("--difuminado-burbuja", (a.difuminado || 0) + "px");
+  const tr = $("apariencia-transparencia");
+  const di = $("apariencia-difuminado");
+  if (tr) tr.value = String(a.transparencia || 0);
+  if (di) di.value = String(a.difuminado || 0);
+  pintarPaletasApariencia();
+}
+function pintarPaletasApariencia() {
+  const a = leerApariencia();
+  const pintar = (id, valores, actual, alElegir) => {
+    const caja = $(id);
+    if (!caja) return;
+    caja.replaceChildren();
+    for (const valor of valores) {
+      const b = el("button");
+      b.type = "button";
+      b.style.background = valor || "var(--fondo)";
+      b.classList.toggle("activo", (actual || "") === valor);
+      b.setAttribute("aria-label", valor || "Sin fondo");
+      b.addEventListener("click", () => alElegir(valor));
+      caja.appendChild(b);
+    }
+  };
+  pintar("paleta-fondo", FONDOS, a.fondoFoto ? "__foto" : (a.fondo || ""),
+    (valor) => {
+      const ap = leerApariencia();
+      ap.fondo = valor; delete ap.fondoFoto;
+      guardarApariencia(ap); aplicarApariencia();
+    });
+  pintar("paleta-propia", COLORES_BURBUJA, a.propia || "#2b4a8f", (valor) => {
+    const ap = leerApariencia(); ap.propia = valor;
+    guardarApariencia(ap); aplicarApariencia();
+  });
+  pintar("paleta-ajena", COLORES_BURBUJA, a.ajena || "#1f232e", (valor) => {
+    const ap = leerApariencia(); ap.ajena = valor;
+    guardarApariencia(ap); aplicarApariencia();
+  });
+}
+async function ponerFondoFoto(evento) {
+  const archivo = evento.target.files && evento.target.files[0];
+  evento.target.value = "";
+  if (!archivo) return;
+  try {
+    const bitmap = await createImageBitmap(archivo);
+    const escala = Math.min(1, 900 / Math.max(bitmap.width, bitmap.height));
+    const lienzo = document.createElement("canvas");
+    lienzo.width = Math.round(bitmap.width * escala);
+    lienzo.height = Math.round(bitmap.height * escala);
+    lienzo.getContext("2d").drawImage(bitmap, 0, 0, lienzo.width, lienzo.height);
+    const ap = leerApariencia();
+    ap.fondoFoto = lienzo.toDataURL("image/jpeg", 0.82);
+    guardarApariencia(ap);
+    aplicarApariencia();
+  } catch { toast("No se pudo usar esa foto."); }
+}
+
+// ── Diagnóstico de llamada ──
+const diagnosticoLlamada = [];
+function registrarDiagnostico(texto) {
+  const hora = new Date().toLocaleTimeString("es-MX", { hour12: false });
+  diagnosticoLlamada.push(hora + " " + texto);
+  while (diagnosticoLlamada.length > 30) diagnosticoLlamada.shift();
+  const caja = $("diagnostico-llamada");
+  if (caja) caja.textContent = diagnosticoLlamada.join("\n");
+  const linea = $("llamada-diagnostico");
+  if (linea && llamada.estado !== "libre") linea.textContent = texto;
+}
+async function parIceSeleccionado(pc) {
+  try {
+    const stats = await pc.getStats();
+    let par = null;
+    stats.forEach((r) => {
+      if (r.type === "candidate-pair" &&
+          (r.selected || r.state === "succeeded")) par = r;
+    });
+    if (!par) return null;
+    const local = stats.get(par.localCandidateId);
+    const remoto = stats.get(par.remoteCandidateId);
+    return {
+      local: local && local.candidateType,
+      remoto: remoto && remoto.candidateType,
+    };
+  } catch { return null; }
+}
+async function probarIce() {
+  const restaurar = ponerCargando($("btn-probar-ice"), "Probando…");
+  try {
+    const servidores = await obtenerIceServers();
+    const hayTurn = JSON.stringify(servidores).includes("turn:");
+    registrarDiagnostico("ICE: " + servidores.length +
+      " servidores, TURN " + (hayTurn ? "sí" : "NO"));
+    const pc = new RTCPeerConnection({ iceServers: servidores });
+    pc.createDataChannel("prueba");
+    const tipos = new Set();
+    await new Promise((resolve) => {
+      const limite = setTimeout(resolve, 8000);
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate) {
+          const m = / typ (\w+)/.exec(ev.candidate.candidate || "");
+          if (m) tipos.add(m[1]);
+        } else { clearTimeout(limite); resolve(); }
+      };
+      pc.onicecandidateerror = (ev) =>
+        registrarDiagnostico("Error ICE " + (ev.errorCode || "") +
+          " " + (ev.url || ""));
+      pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(resolve);
+    });
+    pc.close();
+    registrarDiagnostico("Candidatos: " +
+      ([...tipos].join(", ") || "ninguno") +
+      (tipos.has("relay") ? " · TURN funciona ✓"
+        : " · sin relay: en redes estrictas puede no conectar"));
+  } catch (e) {
+    registrarDiagnostico("Prueba ICE falló: " + e.message);
+  } finally { restaurar(); }
 }
 
 // ───────────────────────── Arranque ─────────────────────────
@@ -3421,7 +3922,10 @@ function iniciar() {
   $("btn-stickers").addEventListener("click", () => {
     const panel = $("panel-stickers");
     panel.hidden = !panel.hidden;
-    if (!panel.hidden) pintarPanelStickers();
+    if (!panel.hidden) {
+      pintarPanelStickers();
+      registrarCapa("stickers", () => { panel.hidden = true; });
+    } else quitarCapa("stickers");
   });
   $("btn-crear-sticker").addEventListener("click", () =>
     $("input-sticker").click());
@@ -3436,6 +3940,78 @@ function iniciar() {
   $("btn-rechazar").addEventListener("click", rechazarLlamada);
   $("btn-colgar").addEventListener("click", () => terminarLlamada(true));
   $("btn-mute").addEventListener("click", alternarMute);
+
+  // v0.5.0
+  aplicarApariencia();
+  try { history.replaceState({ base: true }, ""); history.pushState({ base: true }, ""); } catch { /* */ }
+  $("btn-info-chat").addEventListener("click", () => cambiarPanel("info"));
+  $("descarga-mi-permiso").addEventListener("change", cambiarPermisoDescarga);
+  $("btn-descargar-visor").addEventListener("click", descargarDesdeVisor);
+  $("btn-cerrar-stickers").addEventListener("click", () => {
+    $("panel-stickers").hidden = true; quitarCapa("stickers");
+  });
+  document.addEventListener("click", (e) => {
+    const panel = $("panel-stickers");
+    if (!panel.hidden && !e.target.closest("#panel-stickers, #btn-stickers")) {
+      panel.hidden = true; quitarCapa("stickers");
+    }
+  });
+  let stickersY = null;
+  $("panel-stickers").addEventListener("touchstart", (e) => {
+    stickersY = e.touches[0].clientY;
+  }, { passive: true });
+  $("panel-stickers").addEventListener("touchend", (e) => {
+    if (stickersY != null &&
+        e.changedTouches[0].clientY - stickersY > 70) {
+      $("panel-stickers").hidden = true; quitarCapa("stickers");
+    }
+    stickersY = null;
+  }, { passive: true });
+  const alternarEnviarVoz = () => {
+    const hayTexto = $("input-texto").value.trim().length > 0;
+    $("btn-enviar").hidden = !hayTexto;
+    $("btn-voz").hidden = hayTexto;
+  };
+  $("input-texto").addEventListener("input", alternarEnviarVoz);
+  alternarEnviarVoz();
+  $("btn-cancelar-previa").addEventListener("click", cerrarPreviaArchivo);
+  $("btn-enviar-previa").addEventListener("click", enviarPreviaArchivo);
+  $("btn-previa-rotar").addEventListener("click", () => {
+    previa.rotacion = (previa.rotacion + 90) % 360;
+    const img = $("previa-media").querySelector("img");
+    if (img) img.style.transform = "rotate(" + previa.rotacion + "deg)";
+  });
+  $("btn-previa-cuadrado").addEventListener("click", (e) => {
+    previa.cuadrado = !previa.cuadrado;
+    e.currentTarget.setAttribute("aria-pressed", String(previa.cuadrado));
+    e.currentTarget.classList.toggle("primario", previa.cuadrado);
+  });
+  $("btn-cerrar-contacto").addEventListener("click", () =>
+    cerrarCapa("perfil-contacto"));
+  $("btn-contacto-llamar").addEventListener("click", () => {
+    cerrarCapa("perfil-contacto");
+    if (contactoActual) iniciarLlamada(contactoActual, null);
+  });
+  $("btn-contacto-multimedia").addEventListener("click", () => {
+    cerrarCapa("perfil-contacto");
+    cambiarPanel("info");
+  });
+  $("input-fondo-chat").addEventListener("change", ponerFondoFoto);
+  $("btn-quitar-fondo").addEventListener("click", () => {
+    const ap = leerApariencia(); delete ap.fondoFoto;
+    guardarApariencia(ap); aplicarApariencia();
+  });
+  $("apariencia-transparencia").addEventListener("input", (e) => {
+    const ap = leerApariencia();
+    ap.transparencia = Number(e.target.value);
+    guardarApariencia(ap); aplicarApariencia();
+  });
+  $("apariencia-difuminado").addEventListener("input", (e) => {
+    const ap = leerApariencia();
+    ap.difuminado = Number(e.target.value);
+    guardarApariencia(ap); aplicarApariencia();
+  });
+  $("btn-probar-ice").addEventListener("click", probarIce);
 
   window.addEventListener("online", () => {
     pintarConexion();

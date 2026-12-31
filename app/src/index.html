@@ -174,9 +174,41 @@
         </div>
 
         <div class="tarjeta">
-          <h3><svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg> Tu huella de seguridad</h3>
+          <h3>Huella</h3>
           <p class="huella" id="perfil-huella"></p>
 
+        </div>
+
+
+        <div class="tarjeta" id="tarjeta-apariencia">
+          <h3>Apariencia del chat</h3>
+          <p class="mini">Fondo</p>
+          <div id="paleta-fondo" class="paleta"></div>
+          <div class="fila">
+            <label class="btn pequeno" for="input-fondo-chat">Foto de fondo</label>
+            <input id="input-fondo-chat" type="file" accept="image/*" hidden />
+            <button id="btn-quitar-fondo" class="btn fantasma pequeno" type="button">Quitar foto</button>
+          </div>
+          <p class="mini">Tus burbujas</p>
+          <div id="paleta-propia" class="paleta"></div>
+          <p class="mini">Burbujas de los demás</p>
+          <div id="paleta-ajena" class="paleta"></div>
+          <label>Transparencia de burbujas
+            <input id="apariencia-transparencia" type="range" min="0" max="80" step="5" value="0" />
+          </label>
+          <label>Difuminado
+            <input id="apariencia-difuminado" type="range" min="0" max="16" step="1" value="0" />
+          </label>
+          <div class="previa-apariencia" id="previa-apariencia">
+            <div class="mensaje">Hola 👋</div>
+            <div class="mensaje propio">¡Hola!</div>
+          </div>
+        </div>
+
+        <div class="tarjeta">
+          <h3>Diagnóstico de llamada</h3>
+          <pre id="diagnostico-llamada" class="diagnostico">Sin llamadas todavía.</pre>
+          <button id="btn-probar-ice" class="btn ancho" type="button">Probar conexión de llamada</button>
         </div>
 
         <div class="tarjeta">
@@ -247,11 +279,13 @@
   <section id="vista-sala" class="vista" hidden>
     <header class="barra">
       <button id="btn-volver" class="btn fantasma icono" type="button" aria-label="Volver"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg></button>
-      <div id="sala-avatar" aria-hidden="true"></div>
-      <div class="barra-titulo">
-        <h2 id="sala-nombre"></h2>
-        <p id="sala-meta" class="mini"></p>
-      </div>
+      <button id="btn-info-chat" class="info-chat-btn" type="button" aria-label="Ver información del chat">
+        <span id="sala-avatar" aria-hidden="true"></span>
+        <span class="barra-titulo">
+          <span id="sala-nombre"></span>
+          <span id="sala-meta" class="mini"></span>
+        </span>
+      </button>
       <button id="btn-llamar-dm" class="btn fantasma icono" type="button"
               aria-label="Llamar" hidden><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z"/></svg></button>
       <button id="btn-copiar-codigo-sala" class="btn fantasma" type="button">Código</button>
@@ -260,6 +294,7 @@
     <nav id="pestanas-sala" class="pestanas">
       <button class="pestana activa" data-panel="chat" type="button">Chat</button>
       <button class="pestana" data-panel="agenda" type="button">Agenda</button>
+      <button class="pestana" data-panel="info" type="button">Info</button>
       <button id="pestana-llamadas" class="pestana" data-panel="llamadas" type="button">
         Llamar <span id="presencia-cuenta" class="insignia" hidden>0</span>
       </button>
@@ -288,7 +323,7 @@
       <div id="panel-stickers" class="panel-stickers" hidden>
         <div class="fila panel-stickers-cabecera">
           <span class="mini">Stickers</span>
-          <button id="btn-crear-sticker" class="btn fantasma pequeno" type="button">+ Crear de una foto</button>
+          <span class="fila"><button id="btn-crear-sticker" class="btn fantasma pequeno" type="button">+ Crear de una foto</button><button id="btn-cerrar-stickers" class="btn fantasma icono" type="button" aria-label="Cerrar stickers">×</button></span>
         </div>
         <div id="rejilla-stickers" class="rejilla-stickers"></div>
         <input id="input-sticker" type="file" accept="image/*" hidden />
@@ -319,6 +354,25 @@
         <button id="btn-enviar" class="btn primario icono" type="submit" aria-label="Enviar"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>
       </form>
       <p id="subiendo" class="mini subiendo" hidden><span class="spinner" aria-hidden="true"></span> Subiendo…</p>
+    </div>
+
+
+    <!-- Panel info: perfil, multimedia compartida y descarga -->
+    <div id="panel-info" class="panel" hidden>
+      <div class="contenido">
+        <div id="info-perfil"></div>
+        <div class="tarjeta">
+          <h3>Descarga de multimedia</h3>
+          <p id="descarga-estado" class="mini">Cargando…</p>
+          <label class="fila interruptor">
+            <input id="descarga-mi-permiso" type="checkbox" />
+            <span>Permitir descarga</span>
+          </label>
+        </div>
+        <h3 class="seccion">Multimedia compartida</h3>
+        <div id="rejilla-multimedia" class="rejilla-multimedia"></div>
+        <p id="multimedia-vacia" class="vacio" hidden>Sin multimedia todavía.</p>
+      </div>
     </div>
 
     <!-- Panel agenda (grupos y DM) -->
@@ -374,10 +428,52 @@
     </div>
   </div>
 
+
+  <!-- ══════════ Previsualización antes de enviar archivo ══════════ -->
+  <div id="modal-previa" class="modal" hidden>
+    <div class="modal-caja previa-caja">
+      <h3 id="previa-titulo">Enviar archivo</h3>
+      <div id="previa-media" class="previa-media"></div>
+      <div class="fila centrado" id="previa-ajustes" hidden>
+        <button id="btn-previa-rotar" class="btn pequeno" type="button">Rotar</button>
+        <button id="btn-previa-cuadrado" class="btn pequeno" type="button" aria-pressed="false">Cuadrado</button>
+      </div>
+      <input id="previa-texto" type="text" placeholder="Texto (opcional)" maxlength="500" />
+      <label>Se borra
+        <select id="previa-efimero">
+          <option value="0">No se borra</option>
+          <option value="3600">En 1 hora</option>
+          <option value="86400">En 24 horas</option>
+          <option value="604800">En 7 días</option>
+        </select>
+      </label>
+      <div class="fila centrado">
+        <button id="btn-cancelar-previa" class="btn" type="button">Cancelar</button>
+        <button id="btn-enviar-previa" class="btn primario" type="button">Enviar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══════════ Perfil de contacto ══════════ -->
+  <div id="modal-perfil-contacto" class="modal" hidden>
+    <div class="modal-caja">
+      <div id="contacto-avatar"></div>
+      <h3 id="contacto-nombre"></h3>
+      <p id="contacto-id" class="mini"></p>
+      <p id="contacto-huella" class="huella-corta"></p>
+      <div class="fila centrado">
+        <button id="btn-contacto-llamar" class="btn primario" type="button">Llamar</button>
+        <button id="btn-contacto-multimedia" class="btn" type="button">Multimedia</button>
+        <button id="btn-cerrar-contacto" class="btn fantasma" type="button">Cerrar</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ══════════ Visor interno de foto/video cifrado ══════════ -->
   <div id="visor" class="visor" hidden>
     <header class="visor-barra">
       <span id="visor-titulo" class="mini"></span>
+      <button id="btn-descargar-visor" class="btn fantasma pequeno" type="button" hidden>Descargar</button>
       <button id="btn-cerrar-visor" class="btn fantasma icono" type="button"
               aria-label="Cerrar"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>
     </header>
@@ -403,6 +499,7 @@
       <div class="avatar-grande" aria-hidden="true"><svg class="icono-svg grande" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 1c-4.97 0-9 4.03-9 9v7c0 1.1.9 2 2 2h4c1.1 0 2-.9 2-2v-3c0-1.1-.9-2-2-2H5v-2c0-3.87 3.13-7 7-7s7 3.13 7 7v2h-4c-1.1 0-2 .9-2 2v3c0 1.1.9 2 2 2h4c1.1 0 2-.9 2-2v-7c0-4.97-4.03-9-9-9z"/></svg></div>
       <h3 id="llamada-nombre"></h3>
       <p id="llamada-estado" class="mini">Conectando…</p>
+      <p id="llamada-diagnostico" class="mini"></p>
       <div class="fila centrado">
         <button id="btn-mute" class="btn" type="button">Silenciar</button>
         <button id="btn-colgar" class="btn peligro" type="button">Colgar</button>
