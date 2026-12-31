@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Chatfriend</title>
+  <title>Chatfriends</title>
   <link rel="stylesheet" href="styles.css" />
   <script src="crypto.js" defer></script>
   <script src="main.js" defer></script>
@@ -13,8 +13,8 @@
   <!-- ══════════ Vista: login / registro ══════════ -->
   <section id="vista-auth" class="vista">
     <div class="auth-caja">
-      <div class="logo" aria-hidden="true">💬</div>
-      <h1>Chatfriend</h1>
+      <div class="logo" aria-hidden="true"><svg class="icono-svg grande" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg></div>
+      <h1>Chatfriends</h1>
       <p class="subtitulo">Chat privado con cifrado de extremo a extremo:
         el servidor nunca ve tus mensajes ni tus fotos.</p>
 
@@ -40,7 +40,7 @@
                  placeholder="Si te invitaron, pégalo aquí" />
         </label>
         <p class="nota">
-          🔒 Acceso limitado: sin código de invitación, tu cuenta queda
+          <svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg> Acceso limitado: sin código de invitación, tu cuenta queda
           pendiente hasta que el administrador la apruebe.
         </p>
         <p id="auth-error" class="error" hidden></p>
@@ -52,7 +52,7 @@
   <!-- ══════════ Vista: cuenta pendiente de aprobación ══════════ -->
   <section id="vista-espera" class="vista" hidden>
     <div class="auth-caja centrado">
-      <div class="logo" aria-hidden="true">⏳</div>
+      <div class="logo" aria-hidden="true"><svg class="icono-svg grande" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 2v6l4 4-4 4v6h12v-6l-4-4 4-4V2H6zm10 14.5V20H8v-3.5l4-4 4 4zm-4-4.5l-4-4V4h8v4l-4 4z"/></svg></div>
       <h1>Cuenta pendiente</h1>
       <p class="subtitulo">
         Hola, <strong id="espera-nombre"></strong>. Tu cuenta
@@ -164,9 +164,9 @@
     <div id="panel-perfil" class="panel-principal" hidden>
       <div class="contenido">
         <div class="tarjeta centrado">
-          <div id="perfil-avatar" class="avatar-grande sin-pulso" aria-hidden="true">🙂</div>
+          <div id="perfil-avatar" class="avatar-grande sin-pulso" aria-hidden="true"><svg class="icono-svg grande" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z"/></svg></div>
           <div class="fila centrado acciones-foto">
-            <label class="btn pequeno" for="input-foto-perfil">📷 Cambiar foto</label>
+            <label class="btn pequeno" for="input-foto-perfil"><svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4zM9 2L7.17 4H4c-1.1 0-2 .9-2 2v12c0 1.1.2 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2h-3.17L15 2H9zm3 15a5 5 0 1 1 0-10 5 5 0 0 1 0 10z"/></svg> Cambiar foto</label>
             <input id="input-foto-perfil" type="file" accept="image/*" hidden />
             <button id="btn-quitar-foto" class="btn fantasma pequeno" type="button" hidden>
               Quitar foto
@@ -183,7 +183,7 @@
         </div>
 
         <div class="tarjeta">
-          <h3>🔒 Tu huella de seguridad</h3>
+          <h3><svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg> Tu huella de seguridad</h3>
           <p class="huella" id="perfil-huella"></p>
           <p class="mini">
             Tus mensajes y archivos se cifran en este dispositivo y solo se
@@ -230,7 +230,7 @@
 
         <h3 class="seccion">Pendientes de aprobación</h3>
         <ul id="lista-pendientes" class="lista-personas"></ul>
-        <p id="pendientes-vacio" class="vacio" hidden>No hay cuentas pendientes. 🎉</p>
+        <p id="pendientes-vacio" class="vacio" hidden>No hay cuentas pendientes.</p>
 
         <h3 class="seccion">Todos los usuarios</h3>
         <ul id="lista-usuarios" class="lista-personas"></ul>
@@ -239,20 +239,20 @@
 
     <nav class="nav-principal" aria-label="Secciones">
       <button class="nav-btn activa" data-seccion="chats" type="button">
-        <span class="nav-icono" aria-hidden="true">💬</span>Chats
+        <span class="nav-icono" aria-hidden="true"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg></span>Chats
       </button>
       <button class="nav-btn" data-seccion="grupos" type="button">
-        <span class="nav-icono" aria-hidden="true">👥</span>Grupos
+        <span class="nav-icono" aria-hidden="true"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5s-3 1.34-3 3 1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg></span>Grupos
       </button>
       <button class="nav-btn" data-seccion="amigos" type="button">
-        <span class="nav-icono" aria-hidden="true">🙋</span>Amigos
+        <span class="nav-icono" aria-hidden="true"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg></span>Amigos
         <span id="amigos-insignia" class="insignia" hidden>0</span>
       </button>
       <button class="nav-btn" data-seccion="perfil" type="button">
-        <span id="nav-perfil-icono" class="nav-icono" aria-hidden="true">🙂</span>Perfil
+        <span id="nav-perfil-icono" class="nav-icono" aria-hidden="true"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z"/></svg></span>Perfil
       </button>
       <button id="nav-admin" class="nav-btn" data-seccion="admin" type="button" hidden>
-        <span class="nav-icono" aria-hidden="true">🛡️</span>Admin
+        <span class="nav-icono" aria-hidden="true"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z"/></svg></span>Admin
       </button>
     </nav>
   </section>
@@ -260,14 +260,14 @@
   <!-- ══════════ Vista: conversación (sala o DM) ══════════ -->
   <section id="vista-sala" class="vista" hidden>
     <header class="barra">
-      <button id="btn-volver" class="btn fantasma icono" type="button" aria-label="Volver">←</button>
+      <button id="btn-volver" class="btn fantasma icono" type="button" aria-label="Volver"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg></button>
       <div id="sala-avatar" aria-hidden="true"></div>
       <div class="barra-titulo">
         <h2 id="sala-nombre"></h2>
         <p id="sala-meta" class="mini"></p>
       </div>
       <button id="btn-llamar-dm" class="btn fantasma icono" type="button"
-              aria-label="Llamar" hidden>📞</button>
+              aria-label="Llamar" hidden><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z"/></svg></button>
       <button id="btn-copiar-codigo-sala" class="btn fantasma" type="button">Código</button>
     </header>
 
@@ -281,18 +281,50 @@
 
     <!-- Panel chat -->
     <div id="panel-chat" class="panel">
-      <p class="nota-cifrado">🔒 Cifrado de extremo a extremo: el servidor no puede leer esto.</p>
+      <p class="nota-cifrado"><svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg> Chat privado: solo ustedes pueden leer esto.</p>
+      <button id="banner-evento" class="banner-evento" type="button" hidden></button>
+      <div class="fila-efimeros">
+        <button id="btn-efimeros" class="btn fantasma pequeno" type="button"
+                aria-haspopup="menu" aria-expanded="false"><svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M15 1H9v2h6V1zm-4 13h2V8h-2v6zm8.03-6.61l1.42-1.42c-.43-.51-.9-.99-1.41-1.41l-1.42 1.42C15.99 4.74 14.05 4 12 4c-4.97 0-9 4.03-9 9s4.02 9 9 9c4.97 0 9-4.03 9-9 0-2.05-.75-3.99-1.97-5.61zM12 20c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z"/></svg> <span id="efimeros-etiqueta">Mensajes normales</span></button>
+        <div id="menu-efimeros" class="menu-flotante" role="menu" hidden>
+          <button type="button" role="menuitem" data-segundos="0">Normales (no se borran)</button>
+          <button type="button" role="menuitem" data-segundos="3600">Se borran en 1 hora</button>
+          <button type="button" role="menuitem" data-segundos="86400">Se borran en 24 horas</button>
+          <button type="button" role="menuitem" data-segundos="604800">Se borran en 7 días</button>
+          <p class="mini">Aplica a lo que envíes desde ahora en esta conversación.</p>
+        </div>
+      </div>
       <div id="mensajes" class="mensajes"></div>
+      <div id="barra-grabacion" class="barra-grabacion" hidden>
+        <span class="punto-grabando" aria-hidden="true"></span>
+        <span id="grabacion-tiempo">0:00</span>
+        <button id="btn-cancelar-voz" class="btn fantasma pequeno" type="button">Cancelar</button>
+        <button id="btn-enviar-voz" class="btn primario pequeno" type="button">Enviar nota de voz</button>
+      </div>
       <form id="form-mensaje" class="composer">
-        <label class="btn icono adjuntar" title="Adjuntar foto o video (se cifra antes de subir)">
-          📎
-          <input id="input-archivo" type="file" accept="image/*,video/*" hidden />
-        </label>
+        <div class="envoltura-anexar">
+          <button id="btn-anexar" class="btn icono adjuntar" type="button"
+                  aria-label="Adjuntar" aria-haspopup="menu" aria-expanded="false"
+                  title="Adjuntar"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M16.5 6v11.5c0 2.21-1.79 4-4 4s-4-1.79-4-4V5c0-1.66 1.34-3 3-3s3 1.34 3 3v10.5c0 .83-.67 1.5-1.5 1.5s-1.5-.67-1.5-1.5V6H10v6.5c0 1.66 1.34 3 3 3s3-1.34 3-3V5c0-2.76-2.24-5-5-5S6 2.24 6 5v12.5c0 3.59 2.91 6.5 6.5 6.5s6.5-2.91 6.5-6.5V6h-2.5z"/></svg></button>
+          <div id="menu-anexar" class="menu-flotante menu-anexar" role="menu" hidden>
+            <button type="button" role="menuitem" data-anexo="foto"><svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg> Foto</button>
+            <button type="button" role="menuitem" data-anexo="video"><svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V4h-4z"/></svg> Video</button>
+            <button type="button" role="menuitem" data-anexo="camara"><svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4zM9 2L7.17 4H4c-1.1 0-2 .9-2 2v12c0 1.1.2 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2h-3.17L15 2H9zm3 15a5 5 0 1 1 0-10 5 5 0 0 1 0 10z"/></svg> Cámara</button>
+            <button type="button" role="menuitem" data-anexo="ubicacion"><svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/></svg> Ubicación</button>
+            <button type="button" role="menuitem" data-anexo="documento"><svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 2H6c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg> Documento</button>
+          </div>
+        </div>
+        <input id="input-foto" type="file" accept="image/*" hidden />
+        <input id="input-video" type="file" accept="video/*" hidden />
+        <input id="input-camara" type="file" accept="image/*" capture="environment" hidden />
+        <input id="input-documento" type="file" hidden />
         <input id="input-texto" type="text" placeholder="Escribe un mensaje…"
                autocomplete="off" maxlength="2000" />
-        <button id="btn-enviar" class="btn primario icono" type="submit" aria-label="Enviar">➤</button>
+        <button id="btn-voz" class="btn icono" type="button" aria-label="Grabar nota de voz"
+                title="Grabar nota de voz"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.91-3c-.49 0-.9.36-.98.85C16.52 14.2 14.47 16 12 16s-4.52-1.8-4.93-4.15c-.08-.49-.49-.85-.98-.85-.61 0-1.09.54-1 1.14.49 3 2.89 5.35 5.91 5.78V20c0 .55.45 1 1 1s1-.45 1-1v-2.08c3.02-.43 5.42-2.78 5.91-5.78.1-.6-.39-1.14-1-1.14z"/></svg></button>
+        <button id="btn-enviar" class="btn primario icono" type="submit" aria-label="Enviar"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>
       </form>
-      <p id="subiendo" class="mini subiendo" hidden>🔒 Cifrando y subiendo archivo…</p>
+      <p id="subiendo" class="mini subiendo" hidden><span class="spinner" aria-hidden="true"></span> Subiendo…</p>
     </div>
 
     <!-- Panel agenda (grupos y DM) -->
@@ -313,7 +345,7 @@
             <input id="evento-fecha" type="datetime-local" required />
           </label>
           <button class="btn primario ancho" type="submit">Agendar</button>
-          <p class="nota">🔒 Título y descripción viajan cifrados; el servidor solo
+          <p class="nota">Título y descripción viajan privados; el servidor solo
             conoce la fecha para poder avisar.</p>
         </form>
         <h3 class="seccion">Próximos eventos</h3>
@@ -335,16 +367,36 @@
     </div>
   </section>
 
+
+  <!-- ══════════ Editor de foto de perfil (recorte y ajuste) ══════════ -->
+  <div id="modal-recorte" class="modal" hidden>
+    <div class="modal-caja recorte-caja">
+      <h3>Ajusta tu foto</h3>
+      <p class="mini">Arrastra para mover la imagen y usa el control para acercar.</p>
+      <div id="recorte-marco" class="recorte-marco">
+        <canvas id="recorte-lienzo" width="320" height="320"></canvas>
+        <div class="recorte-guia" aria-hidden="true"></div>
+      </div>
+      <label class="recorte-zoom">Zoom
+        <input id="recorte-zoom" type="range" min="1" max="3" step="0.01" value="1" />
+      </label>
+      <div class="fila centrado">
+        <button id="btn-cancelar-recorte" class="btn" type="button">Cancelar</button>
+        <button id="btn-usar-recorte" class="btn primario" type="button">Usar esta foto</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ══════════ Visor interno de foto/video cifrado ══════════ -->
   <div id="visor" class="visor" hidden>
     <header class="visor-barra">
       <span id="visor-titulo" class="mini"></span>
       <button id="btn-cerrar-visor" class="btn fantasma icono" type="button"
-              aria-label="Cerrar">✕</button>
+              aria-label="Cerrar"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>
     </header>
     <div id="visor-media" class="visor-media"></div>
     <p class="visor-nota">
-      🔒 Solo visible dentro de la app: no se descarga ni se guarda en tu galería.
+      Solo visible dentro de la app: no se descarga ni se guarda en tu galería.
       (Ninguna app puede impedir una captura de pantalla.)
     </p>
   </div>
@@ -352,7 +404,7 @@
   <!-- ══════════ Llamada entrante ══════════ -->
   <div id="modal-entrante" class="modal" hidden>
     <div class="modal-caja">
-      <div class="avatar-grande" aria-hidden="true">📞</div>
+      <div class="avatar-grande" aria-hidden="true"><svg class="icono-svg grande" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z"/></svg></div>
       <h3 id="entrante-nombre"></h3>
       <p class="mini">Llamada de audio entrante…</p>
       <div class="fila centrado">
@@ -365,7 +417,7 @@
   <!-- ══════════ Pantalla de llamada ══════════ -->
   <div id="pantalla-llamada" class="modal" hidden>
     <div class="modal-caja">
-      <div class="avatar-grande" aria-hidden="true">🎧</div>
+      <div class="avatar-grande" aria-hidden="true"><svg class="icono-svg grande" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 1c-4.97 0-9 4.03-9 9v7c0 1.1.9 2 2 2h4c1.1 0 2-.9 2-2v-3c0-1.1-.9-2-2-2H5v-2c0-3.87 3.13-7 7-7s7 3.13 7 7v2h-4c-1.1 0-2 .9-2 2v3c0 1.1.9 2 2 2h4c1.1 0 2-.9 2-2v-7c0-4.97-4.03-9-9-9z"/></svg></div>
       <h3 id="llamada-nombre"></h3>
       <p id="llamada-estado" class="mini">Conectando…</p>
       <div class="fila centrado">

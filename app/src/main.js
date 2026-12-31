@@ -38,8 +38,10 @@
  *             amistad | presencia_amigos | error
  *
  * Plaintexts (JSON, siempre cifrados): texto {texto};
- * archivo {tipo:"archivo", mime, nombre, claveArchivoB64, ivArchivoB64};
- * evento {titulo, descripcion}.
+ * archivo {tipo:"archivo", mime, nombre, claveArchivoB64, ivArchivoB64,
+ *   esNotaVoz?, duracion?}; ubicacion {tipo:"ubicacion", lat, lng};
+ * evento {titulo, descripcion}. Efímeros: expira_en dentro del plaintext
+ * y como metadato del envío para que el servidor borre al vencer.
  * Contextos AAD: "sala:{id}", "dm:{min}:{max}",
  * "evento:sala:{id}", "evento:dm:{min}:{max}".
  *
@@ -84,6 +86,9 @@ const estado = {
   wsCierreManual: false,
   modoAuth: "login",      // "login" | "registro"
   visorUrl: null,         // blob URL del visor (se revoca al cerrar)
+  urlsPreview: new Set(), // blob URLs de vistas previas (se revocan al salir)
+  efimeroSegundos: 0,     // 0 = normal; >0 mensajes nuevos se borran solos
+  eventoCercano: null,    // {evento, plano} próximo <24h para el banner
 };
 
 const $ = (id) => document.getElementById(id);
@@ -135,6 +140,39 @@ async function copiarTexto(texto, etiqueta) {
 function boton(texto, clase, alPulsar) {
   const b = el("button", "btn " + (clase || ""), texto);
   b.type = "button";
+  b.addEventListener("click", alPulsar);
+  return b;
+}
+
+// Iconos Material (SVG inline, sin red/CDN: funcionan sin conexión).
+const ICONOS = {
+  chat: "M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z",
+  account: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 3c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3zm0 14.2c-2.5 0-4.71-1.28-6-3.22.03-1.99 4-3.08 6-3.08 1.99 0 5.97 1.09 6 3.08-1.29 1.94-3.5 3.22-6 3.22z",
+  call: "M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z",
+  shield: "M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z",
+  check: "M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z",
+  timer: "M15 1H9v2h6V1zm-4 13h2V8h-2v6zm8.03-6.61l1.42-1.42c-.43-.51-.9-.99-1.41-1.41l-1.42 1.42C15.99 4.74 14.05 4 12 4c-4.97 0-9 4.03-9 9s4.02 9 9 9c4.97 0 9-4.03 9-9 0-2.05-.75-3.99-1.97-5.61zM12 20c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z",
+  photo: "M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z",
+  movie: "M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V4h-4z",
+  mic: "M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.91-3c-.49 0-.9.36-.98.85C16.52 14.2 14.47 16 12 16s-4.52-1.8-4.93-4.15c-.08-.49-.49-.85-.98-.85-.61 0-1.09.54-1 1.14.49 3 2.89 5.35 5.91 5.78V20c0 .55.45 1 1 1s1-.45 1-1v-2.08c3.02-.43 5.42-2.78 5.91-5.78.1-.6-.39-1.14-1-1.14z",
+  doc: "M14 2H6c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z",
+  place: "M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z",
+  event: "M17 12h-5v5h5v-5zM16 1v2H8V1H6v2H5c-1.11 0-1.99.9-1.99 2L3 19c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2h-1V1h-2zm3 18H5V8h14v11z",
+  delete: "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z",
+  play: "M8 5v14l11-7z",
+};
+function icono(nombre, clase) {
+  const s = el("span", "icono-svg-envoltura" + (clase ? " " + clase : ""));
+  s.setAttribute("aria-hidden", "true");
+  s.innerHTML = '<svg class="icono-svg" viewBox="0 0 24 24" focusable="false"><path d="' +
+    (ICONOS[nombre] || ICONOS.chat) + '"/></svg>';
+  return s;
+}
+function botonIcono(nombreIcono, texto, clase, alPulsar) {
+  const b = el("button", "btn con-icono " + (clase || ""));
+  b.type = "button";
+  b.appendChild(icono(nombreIcono, "chico"));
+  b.appendChild(el("span", null, texto));
   b.addEventListener("click", alPulsar);
   return b;
 }
@@ -196,14 +234,14 @@ function pintarIconoPerfilNav() {
   const usuario = estado.usuario;
   if (!usuario || !usuario.tiene_foto) {
     icono.replaceChildren();
-    icono.textContent = "🙂";
+    icono.replaceChildren(icono("account"));
     return;
   }
   const id = usuario.id;
   cargarFotoPerfil(id).then((url) => {
     // Si la sesión cambió mientras bajaba la foto, no pintar la vieja.
     if (!estado.usuario || estado.usuario.id !== id || !estado.usuario.tiene_foto) return;
-    if (!url) { icono.replaceChildren(); icono.textContent = "🙂"; return; }
+    if (!url) { icono.replaceChildren(); icono.replaceChildren(icono("account")); return; }
     const img = document.createElement("img");
     img.className = "nav-foto";
     img.alt = "";
@@ -517,10 +555,10 @@ async function prepararCripto() {
     });
     guardarSesion();
     if (registrada && identidad.esNueva) {
-      toast("🔒 Se creó una clave de cifrado nueva en este dispositivo. " +
+      toast("Se creó una clave de cifrado nueva en este dispositivo. " +
         "Los mensajes anteriores no se podrán descifrar aquí.");
     } else if (registrada) {
-      toast("🔒 La clave registrada era de otro dispositivo y se reemplazó " +
+      toast("La clave registrada era de otro dispositivo y se reemplazó " +
         "por la de este. Los mensajes cifrados para la otra clave no se " +
         "podrán leer aquí.");
     }
@@ -535,7 +573,7 @@ async function comprobarEstado() {
     estado.usuario = await api("/api/yo");
     guardarSesion();
     if (estado.usuario.estado === "aprobado") {
-      toast("¡Tu cuenta fue aprobada! 🎉");
+      toast("¡Tu cuenta fue aprobada!");
       await entrarApp();
     } else if (estado.usuario.estado === "pendiente") {
       toast("Todavía pendiente de aprobación. Vuelve a intentarlo en un rato.");
@@ -567,7 +605,7 @@ function pintarPerfil() {
       avatar.replaceChildren(img);
     }).catch(() => {});
   } else {
-    avatar.textContent = "🙂";
+    avatar.appendChild(icono("account", "grande"));
   }
   $("btn-quitar-foto").hidden = !estado.usuario.tiene_foto;
   $("perfil-nombre").textContent = estado.usuario.nombre;
@@ -575,53 +613,7 @@ function pintarPerfil() {
   $("perfil-huella").textContent = estado.miHuella || "—";
   $("perfil-estado").textContent =
     "Estado: " + estado.usuario.estado +
-    (estado.usuario.es_admin ? " · Administrador 🛡️" : "");
-}
-
-/**
- * Reduce la imagen elegida a un JPEG cuadrado de máx. 512px (recorte
- * centrado) y devuelve su base64 sin el prefijo data:. La foto NO va
- * cifrada E2EE: el servidor la guarda y solo la sirve a amigos.
- */
-async function procesarFotoPerfil(archivo) {
-  const bitmap = await createImageBitmap(archivo).catch(() => null);
-  let fuente = bitmap;
-  let ancho, alto;
-  if (bitmap) {
-    ancho = bitmap.width; alto = bitmap.height;
-  } else {
-    // Respaldo sin createImageBitmap: <img> con object URL.
-    const url = URL.createObjectURL(archivo);
-    try {
-      fuente = await new Promise((resolver, rechazar) => {
-        const img = new Image();
-        img.onload = () => resolver(img);
-        img.onerror = rechazar;
-        img.src = url;
-      });
-      ancho = fuente.naturalWidth; alto = fuente.naturalHeight;
-    } finally {
-      URL.revokeObjectURL(url);
-    }
-  }
-  const lado = Math.min(ancho, alto);
-  const destino = Math.min(512, lado);
-  const lienzo = document.createElement("canvas");
-  lienzo.width = destino;
-  lienzo.height = destino;
-  lienzo.getContext("2d").drawImage(
-    fuente, (ancho - lado) / 2, (alto - lado) / 2, lado, lado,
-    0, 0, destino, destino);
-  if (bitmap && bitmap.close) bitmap.close();
-  const blob = await new Promise((resolver) =>
-    lienzo.toBlob(resolver, "image/jpeg", 0.85));
-  if (!blob) throw new Error("No se pudo procesar la imagen.");
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  let binario = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    binario += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  }
-  return btoa(binario);
+    (estado.usuario.es_admin ? " · Administrador" : "");
 }
 
 async function cambiarFotoPerfil(evento) {
@@ -634,17 +626,9 @@ async function cambiarFotoPerfil(evento) {
     return;
   }
   try {
-    const fotoBase64 = await procesarFotoPerfil(archivo);
-    estado.usuario = await api("/api/foto-perfil", {
-      method: "POST",
-      body: { foto_base64: fotoBase64 },
-    });
-    guardarSesion();
-    invalidarFotoPerfil(estado.usuario.id);
-    pintarPerfil();
-    toast("Foto de perfil actualizada. Solo la ven tus amigos. 📷");
+    await abrirEditorRecorte(archivo);
   } catch (e) {
-    toast("No se pudo subir la foto: " + e.message);
+    toast("No se pudo abrir la imagen: " + e.message);
   }
 }
 
@@ -661,6 +645,118 @@ async function quitarFotoPerfil() {
   } catch (e) {
     toast(e.message);
   }
+}
+
+
+// ─────────────── Recorte de foto de perfil ───────────────
+// Editor con arrastre + zoom sobre canvas; la guía circular muestra cómo
+// se verá el avatar. Al confirmar se exporta JPEG cuadrado de 512px.
+const recorte = { img: null, escala: 1, base: 1, x: 0, y: 0, arrastrando: null };
+
+async function abrirEditorRecorte(archivo) {
+  const url = URL.createObjectURL(archivo);
+  try {
+    const img = await new Promise((resolver, rechazar) => {
+      const i = new Image();
+      i.onload = () => resolver(i);
+      i.onerror = rechazar;
+      i.src = url;
+    });
+    recorte.img = img;
+    const lienzo = $("recorte-lienzo");
+    recorte.base = Math.max(lienzo.width / img.naturalWidth,
+      lienzo.height / img.naturalHeight);
+    recorte.escala = 1;
+    recorte.x = (lienzo.width - img.naturalWidth * recorte.base) / 2;
+    recorte.y = (lienzo.height - img.naturalHeight * recorte.base) / 2;
+    $("recorte-zoom").value = "1";
+    $("modal-recorte").hidden = false;
+    dibujarRecorte();
+  } finally {
+    // No revocar aún: la imagen cargada puede seguir usándola.
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+}
+function dibujarRecorte() {
+  const lienzo = $("recorte-lienzo");
+  const ctx = lienzo.getContext("2d");
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, lienzo.width, lienzo.height);
+  if (!recorte.img) return;
+  const e = recorte.base * recorte.escala;
+  ctx.drawImage(recorte.img, recorte.x, recorte.y,
+    recorte.img.naturalWidth * e, recorte.img.naturalHeight * e);
+}
+function limitarRecorte() {
+  const lienzo = $("recorte-lienzo");
+  const e = recorte.base * recorte.escala;
+  const w = recorte.img.naturalWidth * e;
+  const h = recorte.img.naturalHeight * e;
+  recorte.x = Math.min(0, Math.max(lienzo.width - w, recorte.x));
+  recorte.y = Math.min(0, Math.max(lienzo.height - h, recorte.y));
+}
+async function confirmarRecorte() {
+  if (!recorte.img) return;
+  const origen = $("recorte-lienzo");
+  const destino = document.createElement("canvas");
+  destino.width = 512; destino.height = 512;
+  destino.getContext("2d").drawImage(origen, 0, 0, 512, 512);
+  const blob = await new Promise((r) => destino.toBlob(r, "image/jpeg", 0.85));
+  $("modal-recorte").hidden = true;
+  recorte.img = null;
+  if (!blob) { toast("No se pudo procesar la imagen."); return; }
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binario = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binario += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  try {
+    estado.usuario = await api("/api/foto-perfil", {
+      method: "POST",
+      body: { foto_base64: btoa(binario) },
+    });
+    guardarSesion();
+    invalidarFotoPerfil(estado.usuario.id);
+    pintarPerfil();
+    toast("Foto de perfil actualizada. Solo la ven tus amigos.");
+  } catch (e) {
+    toast("No se pudo subir la foto: " + e.message);
+  }
+}
+function conectarEditorRecorte() {
+  const lienzo = $("recorte-lienzo");
+  lienzo.addEventListener("pointerdown", (e) => {
+    recorte.arrastrando = { x: e.clientX, y: e.clientY, ox: recorte.x, oy: recorte.y };
+    lienzo.setPointerCapture(e.pointerId);
+  });
+  lienzo.addEventListener("pointermove", (e) => {
+    if (!recorte.arrastrando) return;
+    const rect = lienzo.getBoundingClientRect();
+    const factor = lienzo.width / rect.width;
+    recorte.x = recorte.arrastrando.ox + (e.clientX - recorte.arrastrando.x) * factor;
+    recorte.y = recorte.arrastrando.oy + (e.clientY - recorte.arrastrando.y) * factor;
+    limitarRecorte();
+    dibujarRecorte();
+  });
+  const soltar = () => { recorte.arrastrando = null; };
+  lienzo.addEventListener("pointerup", soltar);
+  lienzo.addEventListener("pointercancel", soltar);
+  $("recorte-zoom").addEventListener("input", (e) => {
+    const lienzo2 = $("recorte-lienzo");
+    const centro = lienzo2.width / 2;
+    const anterior = recorte.base * recorte.escala;
+    recorte.escala = Number(e.target.value);
+    const nueva = recorte.base * recorte.escala;
+    recorte.x = centro - (centro - recorte.x) * (nueva / anterior);
+    recorte.y = centro - (centro - recorte.y) * (nueva / anterior);
+    limitarRecorte();
+    dibujarRecorte();
+  });
+  $("btn-cancelar-recorte").addEventListener("click", () => {
+    $("modal-recorte").hidden = true;
+    recorte.img = null;
+  });
+  $("btn-usar-recorte").addEventListener("click", confirmarRecorte);
 }
 
 // ───────────────── Chats (DM) y Grupos, pestañas separadas ─────────────────
@@ -821,14 +917,14 @@ function filaPersona(usuario, opciones = {}) {
     const registro = estado.registroClaves[usuario.id];
     if (!usuario.clave_publica) {
       info.appendChild(el("div", "aviso-clave",
-        "⚠ Todavía no tiene clave de cifrado (no ha entrado en la app)."));
+        "Todavía no tiene clave de cifrado (no ha entrado en la app)."));
     } else if (registro) {
       info.appendChild(el("div", "huella-corta",
         "Huella: " + registro.huellaActual.slice(0, 29) + "… " +
         (registro.verificada ? "✓ verificada" : "(sin verificar)")));
       if (registro.cambioSinVerificar) {
         info.appendChild(el("div", "aviso-clave",
-          "⚠ Su clave de cifrado cambió desde la última vez. Puede ser un " +
+          "Su clave de cifrado cambió desde la última vez. Puede ser un " +
           "teléfono nuevo… o alguien suplantándolo. Verifica su huella por " +
           "otro canal antes de confiar."));
       }
@@ -878,13 +974,13 @@ function pintarAmigos() {
   for (const amigo of amigos) {
     const registro = estado.registroClaves[amigo.id];
     const acciones = [
-      boton("💬 Chat", "primario pequeno", () => abrirDM(amigo)),
+      botonIcono("chat", "Chat", "primario pequeno", () => abrirDM(amigo)),
     ];
-    const btnLlamar = boton("📞 Llamar", "pequeno", () => iniciarLlamada(amigo, null));
+    const btnLlamar = botonIcono("call", "Llamar", "pequeno", () => iniciarLlamada(amigo, null));
     btnLlamar.disabled = !amigo.en_linea || llamada.estado !== "libre";
     acciones.push(btnLlamar);
     if (amigo.clave_publica && registro && !registro.verificada) {
-      acciones.push(boton("✓ Marcar huella verificada", "pequeno", () =>
+      acciones.push(botonIcono("check", "Marcar huella verificada", "pequeno", () =>
         marcarHuellaVerificada(amigo.id, amigo.nombre)));
     }
     acciones.push(boton("Eliminar", "fantasma pequeno", () => eliminarAmigo(amigo)));
@@ -959,10 +1055,10 @@ function pintarResultadoBusqueda() {
       pintarResultadoBusqueda();
     }));
   } else if (relacion === "amigos") {
-    const b = boton("Ya son amigos ✓", "pequeno", () => {});
+    const b = botonIcono("check", "Ya son amigos", "pequeno", () => {});
     b.disabled = true;
     acciones.push(b);
-    acciones.push(boton("💬 Chat", "primario pequeno", () => {
+    acciones.push(botonIcono("chat", "Chat", "primario pequeno", () => {
       const amigo = estado.amigosDatos.amigos.find((a) => a.id === usuario.id) || usuario;
       abrirDM(amigo);
     }));
@@ -977,7 +1073,7 @@ async function responderSolicitud(solicitudId, accion, usuario) {
   try {
     await api("/api/amigos/" + solicitudId + "/" + accion, { method: "POST" });
     toast(accion === "aceptar"
-      ? "Ahora " + usuario.nombre + " y tú son amigos. 🎉"
+      ? "Ahora " + usuario.nombre + " y tú son amigos."
       : "Solicitud de " + usuario.nombre + " rechazada.");
     await cargarAmigos();
     cargarConversaciones();
@@ -1084,7 +1180,7 @@ async function generarInvitacion() {
  */
 async function compartirInvitacion(codigo) {
   const texto =
-    "¡Te invito a Chatfriend! 💬\n" +
+    "¡Te invito a Chatfriends!\n" +
     "Código de invitación: " + codigo + "\n" +
     "Al crear tu cuenta pega el código de invitación y entras directo.";
   if (navigator.share) {
@@ -1098,7 +1194,7 @@ async function compartirInvitacion(codigo) {
   }
   try {
     await navigator.clipboard.writeText(texto);
-    toast("Invitación copiada: pégala donde quieras compartirla. 📋");
+    toast("Invitación copiada: pégala donde quieras compartirla.");
   } catch {
     toast(texto);
   }
@@ -1186,9 +1282,16 @@ function manejarEventoWS(datos) {
         // avisar sin contenido (ni texto ni remitente en el toast).
         cargarConversaciones();
         if (estado.usuario && mensaje.autor_id !== estado.usuario.id) {
-          toast("💬 Mensaje nuevo");
+          toast("Mensaje nuevo");
         }
       }
+      break;
+    }
+    case "mensaje_expirado": {
+      const nodo = document.querySelector(
+        '[data-mensaje-id="' + datos.mensaje_id + '"]');
+      if (nodo) nodo.remove();
+      estado.mensajesVistos.delete(datos.mensaje_id);
       break;
     }
     case "presencia": {
@@ -1254,6 +1357,10 @@ function prepararVistaConversacion() {
   estado.mensajesVistos = new Set();
   estado.eventos = [];
   estado.presencia = [];
+  limpiarPreviews();
+  cargarEfimero();
+  $("banner-evento").hidden = true;
+  estado.eventoCercano = null;
   $("mensajes").replaceChildren();
   $("lista-eventos").replaceChildren();
   mostrarVista("sala");
@@ -1318,6 +1425,8 @@ function volverAChats() {
   const eraGrupo = estado.conversacion && estado.conversacion.modo === "sala";
   estado.conversacion = null;
   cerrarVisor();
+  limpiarPreviews();
+  terminarGrabacion(true);
   mostrarVista("principal");
   // De un grupo se vuelve a Grupos; de un DM, a Chats.
   cambiarSeccion(eraGrupo ? "grupos" : "chats");
@@ -1458,6 +1567,7 @@ function pintarMensaje(mensaje, enVivo) {
     const propio = estado.usuario && mensaje.autor_id === estado.usuario.id;
 
     const burbuja = el("div", "mensaje" + (propio ? " propio" : ""));
+    burbuja.dataset.mensajeId = mensaje.id;
     if (!propio) {
       const autor = el("div", "autor");
       const conv = estado.conversacion;
@@ -1472,15 +1582,29 @@ function pintarMensaje(mensaje, enVivo) {
 
     const plano = await descifrarMensaje(mensaje);
     if (estado.conversacion !== convAlPintar) return;
+    const expira = mensaje.expira_en || (plano && plano.expira_en);
+    if (expira && new Date(expira) <= new Date()) return; // ya venció
     if (!plano) {
       burbuja.appendChild(el("div", "texto no-descifrado",
-        "🔒 No se pudo descifrar (clave distinta)"));
+        "No se pudo abrir este mensaje"));
+    } else if (plano.tipo === "ubicacion") {
+      burbuja.appendChild(tarjetaUbicacion(plano));
     } else if (mensaje.tipo === "archivo" || plano.tipo === "archivo") {
       burbuja.appendChild(tarjetaArchivo(mensaje, plano));
     } else {
       burbuja.appendChild(el("div", "texto", plano.texto || ""));
     }
-    burbuja.appendChild(el("div", "hora", formatearHora(mensaje.creado_en)));
+    const pie = el("div", "hora");
+    if (expira) {
+      const marca = el("span", "marca-efimero");
+      marca.appendChild(icono("timer", "chico"));
+      marca.appendChild(el("span", null, textoRestante(expira) + " · "));
+      pie.appendChild(marca);
+      const ms = new Date(expira) - Date.now();
+      if (ms < 2147483647) setTimeout(() => burbuja.remove(), Math.max(ms, 0));
+    }
+    pie.appendChild(el("span", null, formatearHora(mensaje.creado_en)));
+    burbuja.appendChild(pie);
     contenedor.appendChild(burbuja);
 
     if (!enVivo || propio || cercaDelFondo) bajarChat(enVivo);
@@ -1501,16 +1625,8 @@ async function enviarTexto(evento) {
   const btnEnviar = $("btn-enviar");
   btnEnviar.disabled = true;
   try {
-    const destinatarios = await obtenerDestinatarios();
-    const copias = await Cripto.cifrarParaDestinatarios(
-      JSON.stringify({ texto }), destinatarios, contextoMensajes());
-    const mensaje = await api(rutaConversacion("mensajes"), {
-      method: "POST",
-      body: { copias },
-    });
+    await enviarPlanoCifrado({ texto });
     input.value = "";
-    pintarMensaje(mensaje, true); // el eco WS se deduplica por id
-    cargarConversaciones();
   } catch (e) {
     toast(e.message); // el texto se queda en el input para reintentar
   } finally {
@@ -1518,54 +1634,218 @@ async function enviarTexto(evento) {
   }
 }
 
+// ─────────────── Efímeros ───────────────
+// La expiración viaja como metadato (expira_en) para que el servidor borre
+// las copias vencidas, y también dentro del plaintext cifrado para que el
+// cliente oculte el mensaje aunque el servidor tarde en limpiar.
+// Límite honesto: quien ya lo vio, le tomó captura o lo fotografió con
+// otro teléfono lo conserva; efímero no es "imposible de guardar".
+function claveEfimero() {
+  const conv = estado.conversacion;
+  if (!conv) return null;
+  return "mensajeria.efimero." + (conv.modo === "sala" ? "sala" + conv.sala.id : "dm" + conv.amigo.id);
+}
+function cargarEfimero() {
+  const clave = claveEfimero();
+  estado.efimeroSegundos = clave ? Number(localStorage.getItem(clave) || 0) : 0;
+  pintarEtiquetaEfimero();
+}
+function pintarEtiquetaEfimero() {
+  const s = estado.efimeroSegundos;
+  $("efimeros-etiqueta").textContent = !s ? "Mensajes normales"
+    : "Se borran en " + (s < 86400 ? (s / 3600) + " hora" : (s / 86400) + " día(s)");
+  $("btn-efimeros").classList.toggle("activo-efimero", !!s);
+}
+function expiraEnNuevo() {
+  return estado.efimeroSegundos
+    ? new Date(Date.now() + estado.efimeroSegundos * 1000).toISOString()
+    : null;
+}
+function textoRestante(iso) {
+  const ms = new Date(iso) - Date.now();
+  if (ms <= 0) return "borrándose…";
+  const min = Math.round(ms / 60000);
+  if (min < 60) return "se borra en " + Math.max(min, 1) + " min";
+  const h = Math.round(min / 60);
+  if (h < 48) return "se borra en " + h + " h";
+  return "se borra en " + Math.round(h / 24) + " días";
+}
+
 // ─────────────── Archivos cifrados (solo dentro de la app) ───────────────
+// Foto/video/nota de voz/documento: se cifran en el teléfono antes de
+// subir; el servidor guarda un blob opaco. La vista previa se descarga y
+// abre en memoria (blob URL), sin URL pública ni guardado en galería.
+
+const observadorPreviews = ("IntersectionObserver" in window)
+  ? new IntersectionObserver((entradas) => {
+      for (const e of entradas) {
+        if (e.isIntersecting) {
+          observadorPreviews.unobserve(e.target);
+          e.target._cargarPreview && e.target._cargarPreview();
+        }
+      }
+    }, { rootMargin: "200px" })
+  : null;
+
+async function urlArchivoEnMemoria(mensaje, plano) {
+  const cifrado = await bajarArchivoCifrado(mensaje.archivo_id);
+  const claro = await Cripto.descifrarArchivo(
+    cifrado, plano.claveArchivoB64, plano.ivArchivoB64);
+  const url = URL.createObjectURL(
+    new Blob([claro], { type: plano.mime || "application/octet-stream" }));
+  estado.urlsPreview.add(url);
+  return url;
+}
 
 function tarjetaArchivo(mensaje, plano) {
-  const esVideo = (plano.mime || "").startsWith("video/");
-  const tarjeta = el("div", "tarjeta-archivo");
-  tarjeta.appendChild(el("span", "icono-archivo", esVideo ? "🎬" : "🖼️"));
+  const mime = plano.mime || "";
+  const esVideo = mime.startsWith("video/");
+  const esFoto = mime.startsWith("image/");
+  const esAudio = mime.startsWith("audio/") || plano.esNotaVoz;
+  const tarjeta = el("div", "tarjeta-archivo" + (esFoto || esVideo ? " con-preview" : ""));
+
+  if (esFoto || esVideo) {
+    const preview = el("div", "preview-media");
+    const espera = el("div", "preview-espera");
+    espera.appendChild(el("span", "spinner"));
+    espera.appendChild(el("span", null, "Descargando…"));
+    preview.appendChild(espera);
+    preview.title = "Toca para ver completo";
+    preview.setAttribute("role", "button");
+    preview.setAttribute("aria-label", esVideo ? "Ver video" : "Ver foto");
+    let urlLista = null;
+    preview.addEventListener("click", () => verArchivo(mensaje, plano, urlLista));
+    preview._cargarPreview = async () => {
+      try {
+        urlLista = await urlArchivoEnMemoria(mensaje, plano);
+        if (!preview.isConnected) return;
+        let nodo;
+        if (esVideo) {
+          nodo = document.createElement("video");
+          nodo.muted = true; nodo.playsInline = true; nodo.preload = "metadata";
+          nodo.setAttribute("controlsList", "nodownload");
+        } else {
+          nodo = document.createElement("img");
+          nodo.alt = plano.nombre || "Foto";
+          nodo.draggable = false;
+        }
+        nodo.src = urlLista;
+        nodo.addEventListener("contextmenu", (e) => e.preventDefault());
+        preview.replaceChildren(nodo);
+        if (esVideo) preview.appendChild(icono("play", "play-sobre"));
+      } catch {
+        preview.replaceChildren(el("div", "preview-espera", "No se pudo descargar. Toca para reintentar."));
+        preview._cargarPreview = null;
+      }
+    };
+    tarjeta.appendChild(preview);
+    if (observadorPreviews) observadorPreviews.observe(preview);
+    else preview._cargarPreview();
+    return tarjeta;
+  }
+
+  if (esAudio) {
+    const fila = el("div", "nota-voz");
+    fila.appendChild(icono("mic", "chico"));
+    const info = el("div", "info-archivo");
+    info.appendChild(el("div", "titulo-archivo",
+      "Nota de voz" + (plano.duracion ? " · " + formatearDuracion(plano.duracion) : "")));
+    const estadoAudio = el("div", "nombre-archivo", "Descargando…");
+    info.appendChild(estadoAudio);
+    fila.appendChild(info);
+    tarjeta.appendChild(fila);
+    (async () => {
+      try {
+        const url = await urlArchivoEnMemoria(mensaje, plano);
+        if (!tarjeta.isConnected) return;
+        const audio = document.createElement("audio");
+        audio.controls = true;
+        audio.preload = "metadata";
+        audio.src = url;
+        audio.setAttribute("controlsList", "nodownload");
+        estadoAudio.replaceWith(audio);
+      } catch {
+        estadoAudio.textContent = "No se pudo descargar.";
+      }
+    })();
+    return tarjeta;
+  }
+
+  // Documento u otro archivo: se descarga ya abierto solo si el usuario toca.
+  tarjeta.appendChild(icono("doc"));
   const info = el("div", "info-archivo");
-  info.appendChild(el("div", "titulo-archivo",
-    esVideo ? "🔒 Video cifrado" : "🔒 Foto cifrada"));
-  if (plano.nombre) info.appendChild(el("div", "nombre-archivo", plano.nombre));
-  info.appendChild(el("div", "nombre-archivo", "Solo visible dentro de la app"));
+  info.appendChild(el("div", "titulo-archivo", plano.nombre || "Documento"));
+  info.appendChild(el("div", "nombre-archivo", "Documento"));
   tarjeta.appendChild(info);
-  tarjeta.appendChild(boton("Ver", "primario pequeno", () => verArchivo(mensaje, plano)));
+  tarjeta.appendChild(boton("Descargar", "primario pequeno", async () => {
+    try {
+      toast("Descargando…");
+      const url = await urlArchivoEnMemoria(mensaje, plano);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = plano.nombre || "documento";
+      a.click();
+    } catch (e) { toast("No se pudo descargar: " + e.message); }
+  }));
   return tarjeta;
 }
 
-async function subirArchivo(evento) {
-  const input = evento.target;
-  const archivo = input.files && input.files[0];
-  input.value = ""; // permite volver a elegir el mismo archivo
-  if (!archivo || !estado.conversacion) return;
-  if (!/^(image|video)\//.test(archivo.type)) {
-    toast("Solo se pueden adjuntar fotos o videos.");
-    return;
-  }
+function tarjetaUbicacion(plano) {
+  const tarjeta = el("div", "tarjeta-archivo");
+  tarjeta.appendChild(icono("place"));
+  const info = el("div", "info-archivo");
+  info.appendChild(el("div", "titulo-archivo", "Ubicación compartida"));
+  info.appendChild(el("div", "nombre-archivo",
+    Number(plano.lat).toFixed(5) + ", " + Number(plano.lng).toFixed(5)));
+  tarjeta.appendChild(info);
+  tarjeta.appendChild(boton("Ver en mapa", "primario pequeno", () => {
+    window.open("https://www.google.com/maps?q=" + plano.lat + "," + plano.lng,
+      "_blank", "noopener");
+  }));
+  return tarjeta;
+}
+
+function formatearDuracion(segundos) {
+  const s = Math.max(0, Math.round(segundos || 0));
+  return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+}
+
+async function enviarPlanoCifrado(planoObj) {
+  const destinatarios = await obtenerDestinatarios();
+  const expira = expiraEnNuevo();
+  if (expira) planoObj.expira_en = expira;
+  const copias = await Cripto.cifrarParaDestinatarios(
+    JSON.stringify(planoObj), destinatarios, contextoMensajes());
+  const body = { copias };
+  if (expira) body.duracion_segundos = estado.efimeroSegundos; // solo uno: el servidor rechaza ambos
+  const mensaje = await api(rutaConversacion("mensajes"), { method: "POST", body });
+  pintarMensaje(mensaje, true);
+  cargarConversaciones();
+  return mensaje;
+}
+
+async function subirBlobCifrado(blob, nombre, mime, extra) {
+  if (!estado.conversacion) return;
   $("subiendo").hidden = false;
   try {
     const destinatarios = await obtenerDestinatarios();
-    // Cifrar ANTES de subir: el servidor solo recibe el blob cifrado.
     const { bytesCifrados, claveArchivoB64, ivArchivoB64 } =
-      await Cripto.cifrarArchivo(await archivo.arrayBuffer());
-    const plano = JSON.stringify({
-      tipo: "archivo",
-      mime: archivo.type,
-      nombre: archivo.name,
-      claveArchivoB64,
-      ivArchivoB64,
-    });
+      await Cripto.cifrarArchivo(await blob.arrayBuffer());
+    const expira = expiraEnNuevo();
+    const plano = {
+      tipo: "archivo", mime, nombre, claveArchivoB64, ivArchivoB64,
+      ...(extra || {}),
+    };
+    if (expira) plano.expira_en = expira;
     const copias = await Cripto.cifrarParaDestinatarios(
-      plano, destinatarios, contextoMensajes());
+      JSON.stringify(plano), destinatarios, contextoMensajes());
     const formData = new FormData();
     formData.append("archivo",
-      new Blob([bytesCifrados], { type: "application/octet-stream" }),
-      "cifrado.bin");
+      new Blob([bytesCifrados], { type: "application/octet-stream" }), "cifrado.bin");
     formData.append("copias", JSON.stringify(copias));
+    if (expira) formData.append("duracion_segundos", String(estado.efimeroSegundos));
     const mensaje = await api(rutaConversacion("archivos"), {
-      method: "POST",
-      body: formData,
+      method: "POST", body: formData,
     });
     pintarMensaje(mensaje, true);
     cargarConversaciones();
@@ -1576,21 +1856,100 @@ async function subirArchivo(evento) {
   }
 }
 
-/**
- * Baja el blob cifrado, lo descifra en memoria y lo muestra en el visor
- * interno. Sin enlace de descarga, sin abrir fuera, sin guardar en galería:
- * el blob URL se revoca al cerrar. (Las capturas de pantalla no se pueden
- * impedir; la nota del visor lo dice.)
- */
-async function verArchivo(mensaje, plano) {
+async function subirArchivo(evento) {
+  const input = evento.target;
+  const archivo = input.files && input.files[0];
+  input.value = "";
+  if (!archivo) return;
+  await subirBlobCifrado(archivo, archivo.name,
+    archivo.type || "application/octet-stream");
+}
+
+async function compartirUbicacion() {
+  if (!("geolocation" in navigator)) {
+    toast("Este dispositivo no permite obtener la ubicación.");
+    return;
+  }
+  toast("Obteniendo ubicación…");
+  navigator.geolocation.getCurrentPosition(async (pos) => {
+    try {
+      await enviarPlanoCifrado({
+        tipo: "ubicacion",
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+        precision: pos.coords.accuracy,
+      });
+    } catch (e) { toast(e.message); }
+  }, () => toast("No se pudo obtener la ubicación. Revisa el permiso de ubicación."),
+  { enableHighAccuracy: true, timeout: 15000 });
+}
+
+// ─────────────── Nota de voz ───────────────
+const grabacion = { recorder: null, trozos: [], inicio: 0, temporizador: null, stream: null, cancelar: false };
+
+async function iniciarGrabacion() {
+  if (grabacion.recorder) return;
+  if (!navigator.mediaDevices || !("MediaRecorder" in window)) {
+    toast("Este dispositivo no permite grabar notas de voz.");
+    return;
+  }
   try {
-    toast("🔒 Descifrando…");
-    const cifrado = await bajarArchivoCifrado(mensaje.archivo_id);
-    const claro = await Cripto.descifrarArchivo(
-      cifrado, plano.claveArchivoB64, plano.ivArchivoB64);
+    grabacion.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    toast("No se pudo usar el micrófono. Revisa el permiso de micrófono.");
+    return;
+  }
+  const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"]
+    .find((m) => MediaRecorder.isTypeSupported(m)) || "";
+  grabacion.recorder = new MediaRecorder(grabacion.stream, mime ? { mimeType: mime } : undefined);
+  grabacion.trozos = [];
+  grabacion.cancelar = false;
+  grabacion.recorder.addEventListener("dataavailable", (e) => {
+    if (e.data && e.data.size) grabacion.trozos.push(e.data);
+  });
+  grabacion.recorder.addEventListener("stop", async () => {
+    const duracion = (Date.now() - grabacion.inicio) / 1000;
+    const tipo = grabacion.recorder.mimeType || mime || "audio/webm";
+    const blob = new Blob(grabacion.trozos, { type: tipo });
+    detenerGrabacionUI();
+    if (grabacion.cancelar || !blob.size) return;
+    const ext = tipo.includes("mp4") ? "m4a" : tipo.includes("ogg") ? "ogg" : "webm";
+    await subirBlobCifrado(blob, "nota-de-voz." + ext, tipo.split(";")[0],
+      { esNotaVoz: true, duracion: Math.round(duracion) });
+  });
+  grabacion.inicio = Date.now();
+  grabacion.recorder.start();
+  $("barra-grabacion").hidden = false;
+  $("grabacion-tiempo").textContent = "0:00";
+  grabacion.temporizador = setInterval(() => {
+    $("grabacion-tiempo").textContent =
+      formatearDuracion((Date.now() - grabacion.inicio) / 1000);
+  }, 500);
+}
+function detenerGrabacionUI() {
+  clearInterval(grabacion.temporizador);
+  if (grabacion.stream) grabacion.stream.getTracks().forEach((t) => t.stop());
+  grabacion.recorder = null;
+  grabacion.stream = null;
+  $("barra-grabacion").hidden = true;
+}
+function terminarGrabacion(cancelar) {
+  if (!grabacion.recorder) return;
+  grabacion.cancelar = !!cancelar;
+  grabacion.recorder.stop();
+}
+
+/**
+ * Muestra foto/video en el visor interno. Sin enlace de descarga, sin
+ * abrir fuera, sin guardar en galería. (Las capturas de pantalla no se
+ * pueden impedir; la nota del visor lo dice.)
+ */
+async function verArchivo(mensaje, plano, urlExistente) {
+  try {
+    if (!urlExistente) toast("Descargando…");
+    const url = urlExistente || await urlArchivoEnMemoria(mensaje, plano);
     cerrarVisor();
-    estado.visorUrl = URL.createObjectURL(
-      new Blob([claro], { type: plano.mime || "application/octet-stream" }));
+    estado.visorUrl = url;
     const media = $("visor-media");
     media.replaceChildren();
     let nodo;
@@ -1602,13 +1961,13 @@ async function verArchivo(mensaje, plano) {
       nodo.autoplay = true;
     } else {
       nodo = document.createElement("img");
-      nodo.alt = plano.nombre || "Foto cifrada";
+      nodo.alt = plano.nombre || "Foto";
       nodo.draggable = false;
     }
     nodo.src = estado.visorUrl;
     nodo.addEventListener("contextmenu", (e) => e.preventDefault());
     media.appendChild(nodo);
-    $("visor-titulo").textContent = "🔒 " + (plano.nombre || "Archivo cifrado");
+    $("visor-titulo").textContent = plano.nombre || "Archivo";
     $("visor").hidden = false;
   } catch (e) {
     toast("No se pudo abrir: " + e.message);
@@ -1620,11 +1979,15 @@ function cerrarVisor() {
   const video = media.querySelector("video");
   if (video) video.pause();
   media.replaceChildren();
-  if (estado.visorUrl) {
-    URL.revokeObjectURL(estado.visorUrl);
-    estado.visorUrl = null;
-  }
+  // La URL puede ser la misma de la vista previa: no revocarla aquí,
+  // se revoca al salir de la conversación (limpiarPreviews).
+  estado.visorUrl = null;
   $("visor").hidden = true;
+}
+
+function limpiarPreviews() {
+  for (const url of estado.urlsPreview) URL.revokeObjectURL(url);
+  estado.urlsPreview.clear();
 }
 
 // ───────────────────────── Agenda cifrada ─────────────────────────
@@ -1706,29 +2069,51 @@ async function pintarEventos() {
   if (estado.conversacion !== convAlPintar) return;
   lista.replaceChildren();
   $("eventos-vacio").hidden = descifrados.length > 0;
+  // Banner en el chat si hay evento en las próximas 24 h.
+  const proximo = descifrados.find(({ evento }) => {
+    const diff = new Date(evento.fecha_hora) - Date.now();
+    return diff > 0 && diff < 24 * 3600 * 1000;
+  });
+  estado.eventoCercano = proximo || null;
+  pintarBannerEvento();
   const ahora = new Date();
   for (const { evento, plano } of descifrados) {
     const li = el("li", new Date(evento.fecha_hora) < ahora ? "pasado" : "");
     const info = el("div", "evento-info");
     info.appendChild(el("div", "titulo",
-      plano ? plano.titulo : "🔒 Evento cifrado"));
+      plano ? plano.titulo : "Evento"));
     info.appendChild(el("div", "cuando", cuandoEs(evento.fecha_hora)));
     if (plano && plano.descripcion) {
       info.appendChild(el("div", "descripcion", plano.descripcion));
     } else if (!plano) {
       info.appendChild(el("div", "descripcion",
-        "No se pudo descifrar (clave distinta)."));
+        "No se pudo abrir este evento."));
     }
     li.appendChild(info);
     if (evento.creado_por === estado.usuario.id) {
-      const btn = boton("🗑", "fantasma", () =>
-        borrarEvento(evento, plano ? plano.titulo : "evento cifrado"));
+      const btn = botonIcono("delete", "", "fantasma", () =>
+        borrarEvento(evento, plano ? plano.titulo : "evento"));
       btn.title = "Borrar evento";
       li.appendChild(btn);
     }
     lista.appendChild(li);
   }
 }
+
+function pintarBannerEvento() {
+  const banner = $("banner-evento");
+  const cercano = estado.eventoCercano;
+  if (!cercano || new Date(cercano.evento.fecha_hora) <= new Date()) {
+    banner.hidden = true;
+    return;
+  }
+  const titulo = cercano.plano && cercano.plano.titulo
+    ? cercano.plano.titulo : "Evento";
+  banner.replaceChildren(icono("event", "chico"),
+    el("span", null, titulo + " · " + cuandoEs(cercano.evento.fecha_hora)));
+  banner.hidden = false;
+}
+setInterval(pintarBannerEvento, 60000);
 
 async function crearEvento(evento) {
   evento.preventDefault();
@@ -1768,10 +2153,10 @@ async function avisarRecordatorio(evento) {
   const plano = evento ? await descifrarEvento(evento) : null;
   const titulo = plano && plano.titulo ? plano.titulo : "Evento";
   const cuando = evento && evento.fecha_hora ? cuandoEs(evento.fecha_hora) : "";
-  toast("🔔 Recordatorio: " + titulo + (cuando ? " (" + cuando + ")" : ""), "recordatorio");
+  toast("Recordatorio: " + titulo + (cuando ? " (" + cuando + ")" : ""), "recordatorio");
   if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
   if ("Notification" in window && Notification.permission === "granted") {
-    new Notification("🔔 " + titulo, { body: cuando || "Recordatorio de tu conversación" });
+    new Notification(titulo, { body: cuando || "Recordatorio de tu conversación" });
   }
   const conv = estado.conversacion;
   if (conv && evento &&
@@ -1803,7 +2188,7 @@ function pintarPresencia() {
     info.appendChild(el("div", "nombre", usuario.nombre));
     info.appendChild(el("div", "mini", "En línea"));
     li.appendChild(info);
-    const btn = boton("📞 Llamar", "primario", () =>
+    const btn = botonIcono("call", "Llamar", "primario", () =>
       iniciarLlamada(usuario, conv && conv.modo === "sala" ? conv.sala.id : null));
     btn.disabled = llamada.estado !== "libre";
     li.appendChild(btn);
@@ -2135,7 +2520,51 @@ function iniciar() {
   document.querySelectorAll(".pestana").forEach((b) =>
     b.addEventListener("click", () => cambiarPanel(b.dataset.panel)));
   $("form-mensaje").addEventListener("submit", enviarTexto);
-  $("input-archivo").addEventListener("change", subirArchivo);
+  for (const id of ["input-foto", "input-video", "input-camara", "input-documento"]) {
+    $(id).addEventListener("change", subirArchivo);
+  }
+  const alternarMenu = (btnId, menuId) => {
+    const menu = $(menuId);
+    const abrir = menu.hidden;
+    $("menu-anexar").hidden = true;
+    $("menu-efimeros").hidden = true;
+    menu.hidden = !abrir;
+    $(btnId).setAttribute("aria-expanded", String(abrir));
+  };
+  $("btn-anexar").addEventListener("click", () => alternarMenu("btn-anexar", "menu-anexar"));
+  $("btn-efimeros").addEventListener("click", () => alternarMenu("btn-efimeros", "menu-efimeros"));
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".envoltura-anexar, .fila-efimeros")) {
+      $("menu-anexar").hidden = true;
+      $("menu-efimeros").hidden = true;
+    }
+  });
+  document.querySelectorAll("#menu-anexar [data-anexo]").forEach((b) =>
+    b.addEventListener("click", () => {
+      $("menu-anexar").hidden = true;
+      const tipo = b.dataset.anexo;
+      if (tipo === "ubicacion") compartirUbicacion();
+      else $("input-" + tipo).click();
+    }));
+  document.querySelectorAll("#menu-efimeros [data-segundos]").forEach((b) =>
+    b.addEventListener("click", () => {
+      estado.efimeroSegundos = Number(b.dataset.segundos);
+      const clave = claveEfimero();
+      if (clave) {
+        if (estado.efimeroSegundos) localStorage.setItem(clave, String(estado.efimeroSegundos));
+        else localStorage.removeItem(clave);
+      }
+      $("menu-efimeros").hidden = true;
+      pintarEtiquetaEfimero();
+      toast(estado.efimeroSegundos
+        ? "Los mensajes nuevos se borrarán solos."
+        : "Mensajes normales: ya no se borran solos.");
+    }));
+  $("banner-evento").addEventListener("click", () => cambiarPanel("agenda"));
+  $("btn-voz").addEventListener("click", iniciarGrabacion);
+  $("btn-enviar-voz").addEventListener("click", () => terminarGrabacion(false));
+  $("btn-cancelar-voz").addEventListener("click", () => terminarGrabacion(true));
+  conectarEditorRecorte();
   $("form-evento").addEventListener("submit", crearEvento);
   $("btn-cerrar-visor").addEventListener("click", cerrarVisor);
   $("btn-aceptar").addEventListener("click", aceptarLlamada);
