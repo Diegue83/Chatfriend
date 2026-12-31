@@ -10,13 +10,20 @@
 </head>
 <body>
 
+  <!-- Splash de arranque: logo breve, se desvanece al cargar la app -->
+  <div id="splash" aria-hidden="true">
+    <div class="splash-logo"><svg class="icono-svg" viewBox="0 0 24 24" focusable="false"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg></div>
+    <div class="splash-nombre">Chatfriends</div>
+  </div>
+
+  <div id="banner-sin-conexion" hidden>Sin conexión</div>
+
   <!-- ══════════ Vista: login / registro ══════════ -->
   <section id="vista-auth" class="vista">
     <div class="auth-caja">
       <div class="logo" aria-hidden="true"><svg class="icono-svg grande" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg></div>
       <h1>Chatfriends</h1>
-      <p class="subtitulo">Chat privado con cifrado de extremo a extremo:
-        el servidor nunca ve tus mensajes ni tus fotos.</p>
+      <p class="subtitulo">Chat privado y cifrado.</p>
 
       <div class="segmentado" role="tablist">
         <button id="tab-login" class="seg activo" type="button">Iniciar sesión</button>
@@ -39,10 +46,7 @@
           <input id="auth-invitacion" type="text" autocomplete="off"
                  placeholder="Si te invitaron, pégalo aquí" />
         </label>
-        <p class="nota">
-          <svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg> Acceso limitado: sin código de invitación, tu cuenta queda
-          pendiente hasta que el administrador la apruebe.
-        </p>
+        <p class="nota">Sin invitación, tu cuenta espera aprobación.</p>
         <p id="auth-error" class="error" hidden></p>
         <button id="auth-boton" class="btn primario ancho" type="submit">Entrar</button>
       </form>
@@ -55,9 +59,8 @@
       <div class="logo" aria-hidden="true"><svg class="icono-svg grande" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 2v6l4 4-4 4v6h12v-6l-4-4 4-4V2H6zm10 14.5V20H8v-3.5l4-4 4 4zm-4-4.5l-4-4V4h8v4l-4 4z"/></svg></div>
       <h1>Cuenta pendiente</h1>
       <p class="subtitulo">
-        Hola, <strong id="espera-nombre"></strong>. Tu cuenta
-        (<code id="espera-codigo"></code>) todavía no está aprobada.
-        El administrador tiene que aprobarla antes de que puedas chatear.
+        Hola, <strong id="espera-nombre"></strong> (<code id="espera-codigo"></code>).
+        Esperando aprobación.
       </p>
       <p id="espera-error" class="error" hidden></p>
       <button id="btn-comprobar-estado" class="btn primario ancho" type="button">
@@ -83,10 +86,7 @@
       <div class="contenido">
         <p id="chats-error" class="error" hidden></p>
         <ul id="lista-conversaciones" class="lista-conversaciones"></ul>
-        <p id="chats-vacio" class="vacio" hidden>
-          Todavía no tienes chats privados. Agrega amigos por su ID en la
-          pestaña Amigos; los grupos viven en su propia pestaña.
-        </p>
+        <p id="chats-vacio" class="vacio" hidden>Sin chats todavía.</p>
       </div>
     </div>
 
@@ -101,7 +101,7 @@
             <button class="btn primario" type="submit">Crear</button>
           </div>
           <div id="grupo-creado" class="codigo-caja" hidden>
-            <p>Comparte este código para invitar al grupo:</p>
+            <p>Código del grupo:</p>
             <div class="fila">
               <code id="grupo-creado-codigo"></code>
               <button id="btn-copiar-codigo-grupo" class="btn" type="button">Copiar</button>
@@ -110,7 +110,7 @@
         </form>
 
         <form id="form-unirse-grupo" class="tarjeta">
-          <h3>Unirse a un grupo con código</h3>
+          <h3>Unirse con código</h3>
           <div class="fila">
             <input id="unirse-grupo-codigo" type="text" placeholder="Código del grupo"
                    autocomplete="off" required />
@@ -120,9 +120,7 @@
         <p id="grupos-error" class="error" hidden></p>
         <h3 class="seccion">Mis grupos</h3>
         <ul id="lista-grupos" class="lista-conversaciones"></ul>
-        <p id="grupos-vacio" class="vacio" hidden>
-          Todavía no estás en ningún grupo. Crea uno o únete con un código.
-        </p>
+        <p id="grupos-vacio" class="vacio" hidden>Sin grupos todavía.</p>
       </div>
     </div>
 
@@ -131,8 +129,6 @@
       <div class="contenido">
         <form id="form-buscar-amigo" class="tarjeta">
           <h3>Agregar por ID</h3>
-          <p class="mini">Pídele a tu amigo su ID (está en su Perfil) y búscalo aquí.
-            Solo los amigos pueden escribirse, llamarse y verse en línea.</p>
           <div class="fila">
             <input id="buscar-codigo" type="text" placeholder="CF-XXXXXX"
                    autocomplete="off" autocapitalize="characters" required />
@@ -154,9 +150,7 @@
 
         <h3 class="seccion">Mis amigos</h3>
         <ul id="lista-amigos" class="lista-personas"></ul>
-        <p id="amigos-vacio" class="vacio" hidden>
-          Todavía no tienes amigos. Comparte tu ID (en Perfil) o busca el de alguien.
-        </p>
+        <p id="amigos-vacio" class="vacio" hidden>Sin amigos todavía.</p>
       </div>
     </div>
 
@@ -172,11 +166,8 @@
               Quitar foto
             </button>
           </div>
-          <p class="mini">Tu foto solo la ven tus amigos aceptados. Ojo: a
-            diferencia de los mensajes, la foto de perfil no va cifrada de
-            extremo a extremo; el servidor la guarda restringida a amigos.</p>
           <h3 id="perfil-nombre"></h3>
-          <p class="mini">Tu ID para que te agreguen como amigo:</p>
+          <p class="mini">Tu ID:</p>
           <div class="id-grande" id="perfil-id"></div>
           <button id="btn-copiar-id" class="btn primario" type="button">Copiar mi ID</button>
           <p id="perfil-estado" class="mini"></p>
@@ -185,28 +176,14 @@
         <div class="tarjeta">
           <h3><svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg> Tu huella de seguridad</h3>
           <p class="huella" id="perfil-huella"></p>
-          <p class="mini">
-            Tus mensajes y archivos se cifran en este dispositivo y solo se
-            descifran en el dispositivo de quien los recibe: el servidor nunca
-            ve el texto ni las fotos, solo copias cifradas. La huella identifica
-            la clave de este dispositivo; compárala con la que tus amigos ven
-            de ti para confirmar que nadie se interpuso.
-          </p>
-          <p class="mini">
-            Ojo: tu clave vive solo en este dispositivo. Si lo pierdes o cambias
-            de teléfono, el historial anterior no se podrá descifrar.
-          </p>
+
         </div>
 
         <div class="tarjeta">
           <h3>Actualización</h3>
-          <p class="mini">La app avisa sola cuando hay una versión nueva;
-            también puedes buscarla aquí.</p>
           <div id="tarjeta-actualizacion" hidden>
             <p id="actualizacion-texto"></p>
             <button id="btn-descargar-actualizacion" class="btn primario ancho" type="button">Descargar actualización</button>
-            <p class="mini">Se descarga en el navegador y Android la
-              instala encima de esta versión, sin perder tus chats.</p>
           </div>
           <button id="btn-buscar-actualizacion" class="btn ancho" type="button">Buscar actualización</button>
         </div>
@@ -220,13 +197,11 @@
       <div class="contenido">
         <div class="tarjeta">
           <h3>Códigos de invitación</h3>
-          <p class="mini">Quien se registre con un código entra aprobado al instante;
-            sin código, queda pendiente de tu aprobación.</p>
           <button id="btn-generar-invitacion" class="btn primario ancho" type="button">
             Generar código de invitación
           </button>
           <div id="invitacion-creada" class="codigo-caja" hidden>
-            <p>Comparte este código con quien quieras invitar:</p>
+            <p>Código de invitación:</p>
             <div class="fila">
               <code id="invitacion-codigo"></code>
               <button id="btn-copiar-invitacion" class="btn" type="button">Copiar</button>
@@ -234,8 +209,6 @@
             <button id="btn-compartir-invitacion" class="btn primario ancho" type="button">
               Compartir invitación
             </button>
-            <p class="mini">Comparte solo el código de invitación
-              (el APK se comparte por WhatsApp u otro medio).</p>
           </div>
         </div>
 
@@ -294,7 +267,6 @@
 
     <!-- Panel chat -->
     <div id="panel-chat" class="panel">
-      <p class="nota-cifrado"><svg class="icono-svg chico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg> Chat privado: solo ustedes pueden leer esto.</p>
       <button id="banner-evento" class="banner-evento" type="button" hidden></button>
       <div class="fila-efimeros">
         <button id="btn-efimeros" class="btn fantasma pequeno" type="button"
@@ -304,7 +276,6 @@
           <button type="button" role="menuitem" data-segundos="3600">Se borran en 1 hora</button>
           <button type="button" role="menuitem" data-segundos="86400">Se borran en 24 horas</button>
           <button type="button" role="menuitem" data-segundos="604800">Se borran en 7 días</button>
-          <p class="mini">Aplica a lo que envíes desde ahora en esta conversación.</p>
         </div>
       </div>
       <div id="mensajes" class="mensajes"></div>
@@ -358,24 +329,18 @@
             <input id="evento-fecha" type="datetime-local" required />
           </label>
           <button class="btn primario ancho" type="submit">Agendar</button>
-          <p class="nota">Título y descripción viajan privados; el servidor solo
-            conoce la fecha para poder avisar.</p>
         </form>
         <h3 class="seccion">Próximos eventos</h3>
         <ul id="lista-eventos" class="lista-eventos"></ul>
-        <p id="eventos-vacio" class="vacio" hidden>No hay eventos en esta conversación.</p>
+        <p id="eventos-vacio" class="vacio" hidden>Sin eventos.</p>
       </div>
     </div>
 
     <!-- Panel llamadas / presencia (solo grupos; el servidor solo muestra amigos) -->
     <div id="panel-llamadas" class="panel" hidden>
       <div class="contenido">
-        <p class="mini">Amigos conectados ahora en este grupo. Toca «Llamar» para
-          una llamada de audio 1 a 1.</p>
         <ul id="lista-presencia" class="lista-presencia"></ul>
-        <p id="presencia-vacio" class="vacio" hidden>
-          Ningún amigo está conectado en este momento.
-        </p>
+        <p id="presencia-vacio" class="vacio" hidden>Nadie conectado.</p>
       </div>
     </div>
   </section>
@@ -385,7 +350,6 @@
   <div id="modal-recorte" class="modal" hidden>
     <div class="modal-caja recorte-caja">
       <h3>Ajusta tu foto</h3>
-      <p class="mini">Arrastra para mover la imagen y usa el control para acercar.</p>
       <div id="recorte-marco" class="recorte-marco">
         <canvas id="recorte-lienzo" width="320" height="320"></canvas>
         <div class="recorte-guia" aria-hidden="true"></div>
@@ -408,10 +372,6 @@
               aria-label="Cerrar"><svg class="icono-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>
     </header>
     <div id="visor-media" class="visor-media"></div>
-    <p class="visor-nota">
-      Solo visible dentro de la app: no se descarga ni se guarda en tu galería.
-      (Ninguna app puede impedir una captura de pantalla.)
-    </p>
   </div>
 
   <!-- ══════════ Llamada entrante ══════════ -->
@@ -419,7 +379,7 @@
     <div class="modal-caja">
       <div class="avatar-grande" aria-hidden="true"><svg class="icono-svg grande" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z"/></svg></div>
       <h3 id="entrante-nombre"></h3>
-      <p class="mini">Llamada de audio entrante…</p>
+      <p class="mini">Llamada entrante…</p>
       <div class="fila centrado">
         <button id="btn-rechazar" class="btn peligro" type="button">Rechazar</button>
         <button id="btn-aceptar" class="btn exito" type="button">Aceptar</button>
