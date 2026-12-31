@@ -113,7 +113,7 @@ Escucha en `0.0.0.0:$PORT` (Render inyecta `PORT`; sin esa variable usa
 | `PORT`          | `8080`          | Puerto de escucha                                                           |
 | `DATABASE_PATH` | `mensajeria.db` | Archivo SQLite (se crea solo)                                               |
 | `UPLOADS_DIR`   | `uploads`       | Carpeta de blobs cifrados                                                   |
-| `ADMIN_USUARIO` | _(sin poner)_   | Nombre que entra como admin+aprobado al registrarse; si ya existe en la BD, se promueve a admin+aprobado en cada arranque |
+| `ADMIN_USUARIO` | _(sin poner)_   | Nombre del admin sembrado desde el entorno (con `ADMIN_CLAVE`). Sin `ADMIN_CLAVE` no se siembra ni se promueve a nadie |
 | `ADMIN_CLAVE`   | _(sin poner)_   | Contraseña de ese admin. Con `ADMIN_USUARIO`, en cada arranque la cuenta se crea si no existe o se actualiza (clave incluida) si ya existe: persiste aunque el disco de Render se borre, sin registrarla a mano |
 | `ICE_SERVERS_JSON` | _(sin poner)_ | Array JSON de `iceServers` WebRTC para `GET /api/ice`. Sin poner: STUN de Google + TURN público de OpenRelay (pruebas) |
 
@@ -181,9 +181,10 @@ en español. Salvo el registro (201), las respuestas de éxito son 200.
 - `POST /api/registro {nombre, clave, codigo_invitacion?}` →
   `201 {token, usuario}`; `409` si el nombre existe (sin distinguir
   mayúsculas); clave mínima 4 caracteres. Reglas de estado inicial:
-  - Primer usuario de la BD → `aprobado` + admin.
-  - Nombre igual a `ADMIN_USUARIO` (sin distinguir mayúsculas) →
-    `aprobado` + admin.
+  - Nadie se registra como admin desde la app si ya existe un admin
+    o hay `ADMIN_USUARIO` configurado: el admin se siembra desde el
+    entorno. Solo sin variables y con la BD vacía, el primer
+    registro queda `aprobado` + admin (bootstrap).
   - Con `codigo_invitacion` válido y sin usar → `aprobado` y el código
     se consume (un solo uso). Código inválido o ya usado → `400`
     (también si eras el primero/admin).
@@ -465,12 +466,12 @@ prototipo y la adapta:
 Endpoint público que anuncia la versión más reciente de la app:
 
 ```json
-{ "version": "0.4.0", "url_descarga": "https://…/chatfriends.apk", "notas": "Qué cambió" }
+{ "version": "0.5.0", "url_descarga": "https://…/chatfriends.apk", "notas": "Qué cambió" }
 ```
 
 Se controla con variables de entorno, sin tocar código ni la BD:
 
-- `VERSION_APP`: versión publicada (defecto `0.4.0`).
+- `VERSION_APP`: versión publicada (defecto `0.5.0`).
 - `URL_APK`: enlace directo y público al APK (defecto vacío: el
   cliente no ofrece actualización).
 - `NOTAS_VERSION`: texto corto de novedades (defecto vacío).
@@ -504,3 +505,29 @@ pon su lista en `ICE_SERVERS_JSON`.
 - Stickers: sin cambios de servidor. El emoji viaja cifrado en el
   plaintext (`{tipo:"sticker", emoji}`) y el de foto como blob opaco
   cifrado igual que cualquier archivo (`esSticker` en el plaintext).
+
+
+## Admin de entorno, descarga y llamada (v0.5.0)
+
+- **Admin solo desde entorno**: con `ADMIN_USUARIO` + `ADMIN_CLAVE`
+  la cuenta se crea/actualiza admin aprobada en cada arranque y no se
+  puede desactivar ni rechazar desde el panel. Registrarse desde la
+  app nunca da admin si ya existe uno o hay `ADMIN_USUARIO`
+  configurado. Sin variables y con la BD vacía, el primer registro
+  queda admin (bootstrap, para no dejar la instalación sin gobierno).
+  Con `ADMIN_USUARIO` pero sin `ADMIN_CLAVE` no se siembra a nadie.
+- **Permiso de descarga de ambos**: tabla `permisos_descarga`
+  (usuario + conversación `dm:<min>:<max>` / `sala:<id>`).
+  `GET|POST /api/dm/{id}/permiso-descarga` y
+  `GET|POST /api/salas/{id}/permiso-descarga` devuelven
+  `{mi_permiso, todos, faltan, propietarios}`. En grupo, `todos`
+  exige a todos los miembros actuales. `GET /api/archivos/{id}`
+  sigue sirviendo para ver dentro de la app; con `?descargar=1`
+  exige `todos` y si no, `403`.
+- **Efímeros en multimedia**: la subida multipart ya aceptaba
+  `duracion_segundos`; la limpieza borra copias y blob al vencer y
+  la descarga filtra vencidos. La v0.5.0 lo expone en la
+  previsualización antes de enviar.
+- **Llamada**: `GET /api/ice` sin cambios de contrato; el cliente
+  registra diagnóstico (candidatos, errores ICE, ruta elegida) y
+  reintenta con ICE restart. OpenRelay sigue siendo solo pruebas.
