@@ -1,33 +1,57 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Snippet para fusionar a mano en el AndroidManifest.xml que genera Tauri:
-    src-tauri/gen/android/app/src/main/AndroidManifest.xml
-  (tras `npm run android:init` / `cargo tauri android init`).
+  Snippet de referencia con los permisos Android de Chatfriends.
 
-  Los <uses-permission> van como hijos de <manifest>, fuera de <application>.
-  El <service> va dentro de <application>. No dupliques INTERNET si ya está
-  (Tauri lo declara por defecto).
+  En CI NO hace falta fusionarlo a mano: el paso "Agregar permisos
+  Android al manifest" de .github/workflows/build-android.yml parchea
+  el manifest que genera Tauri
+  (src-tauri/gen/android/app/src/main/AndroidManifest.xml) insertando
+  los <uses-permission> que falten de esta misma lista. Mantén ambas
+  listas sincronizadas si agregas o quitas un permiso.
+
+  Los <uses-permission> van como hijos de <manifest>, fuera de
+  <application>. El <service> va dentro de <application>.
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Red: REST + WebSocket contra el servidor configurable -->
+    <!-- Red: REST + WebSocket contra el servidor (mensajes, eventos, señalización WebRTC) -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Llamada de audio WebRTC -->
+    <!-- Micrófono: llamada de audio WebRTC y notas de voz (runtime) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
-    <!-- Foreground service de llamada (audio en segundo plano) -->
+    <!-- Cámara: tomar fotos/videos desde la app para compartirlos (runtime) -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <!-- Ubicación precisa: compartir ubicación exacta en un chat/evento (runtime) -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+
+    <!-- Ubicación aproximada: alternativa de menor precisión si el usuario no da la precisa (runtime) -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
+    <!-- Notificaciones: mensajes nuevos y recordatorios de eventos; Android 13+ es runtime -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Foreground service: mantener la llamada de audio viva en segundo plano -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
     <!-- Android 14+: obligatorio para foregroundServiceType="microphone" -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
-    <!-- Notificación persistente del servicio / recordatorios (Android 13+: runtime) -->
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
-    <!-- Que la CPU no duerma a mitad de llamada (WakeLock del servicio) -->
+    <!-- WakeLock: que la CPU no duerma a mitad de llamada -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- Audio: enrutar la llamada (altavoz/auricular) y ajustar el modo de audio -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+    <!-- Galería: elegir imágenes para compartir (Android 13+; runtime) -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+
+    <!-- Galería: elegir videos para compartir (Android 13+; runtime) -->
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+
+    <!-- Archivos de audio: elegir audios para compartir (Android 13+; runtime) -->
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
 
     <!-- OJO prototipo: si el servidor va por http:// (LAN/localhost), Android
          bloquea el tráfico en claro por defecto. Añade a la etiqueta
