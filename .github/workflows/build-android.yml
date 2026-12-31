@@ -174,10 +174,13 @@ jobs:
               sys.exit(0)
 
           # 1) Carga de keystore.properties al principio del archivo.
-          # (La plantilla ya importa java.util.Properties; no duplicarlo.)
+          # Los imports deben ir antes que cualquier val: la plantilla
+          # ya importa java.util.Properties más abajo, así que se quita
+          # de ahí y se pone en la cabecera para no duplicarlo ni usarlo
+          # antes de importarlo.
+          texto = texto.replace("import java.util.Properties\n", "", 1)
           cabecera = "import java.io.FileInputStream\n"
-          if "import java.util.Properties" not in texto:
-              cabecera += "import java.util.Properties\n"
+          cabecera += "import java.util.Properties\n"
           cabecera += (
               "\n"
               "val keystoreProperties = Properties()\n"
