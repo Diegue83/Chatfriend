@@ -173,6 +173,40 @@ jobs:
           print(f"Permisos agregados a {ruta}: {', '.join(faltantes)}")
           PYEOF
 
+      # Splash nativo Android (API 31+): fondo oscuro + icono de la app
+      # mientras arranca el WebView; el splash con logo de la propia app
+      # (index.html) toma el relevo. Parche idempotente y NO fatal: si
+      # la plantilla de Tauri cambia, avisa y sigue (queda el splash
+      # de la app), nunca rompe la compilación por esto.
+      - name: Splash nativo Android (tema)
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib
+
+          base = pathlib.Path("app/src-tauri/gen/android/app/src/main/res")
+          candidatos = sorted(base.glob("values*/themes.xml")) + \
+              sorted(base.glob("values*/styles.xml"))
+          if not candidatos:
+              print("AVISO: sin themes.xml/styles.xml; solo splash de la app.")
+              raise SystemExit(0)
+          ruta = candidatos[0]
+          texto = ruta.read_text()
+          if "windowSplashScreenBackground" in texto:
+              print("Splash nativo ya estaba en el tema; no se toca nada.")
+              raise SystemExit(0)
+          if "</style>" not in texto:
+              print(f"AVISO: {ruta} sin </style>; solo splash de la app.")
+              raise SystemExit(0)
+          items = (
+              '        <item name="android:windowSplashScreenBackground">#0f1115</item>\n'
+              '        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>\n'
+              '        <item name="android:windowBackground">#0f1115</item>\n'
+          )
+          texto = texto.replace("</style>", items + "    </style>", 1)
+          ruta.write_text(texto)
+          print(f"Splash nativo agregado a {ruta}.")
+          PYEOF
+
       # Firma del APK release.
       #
       # Si existen los secrets KEYSTORE_BASE64, KEYSTORE_PASSWORD,
