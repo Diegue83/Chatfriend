@@ -1,4 +1,4 @@
-# Chatfriend — app Tauri 2
+# Chatfriends — app Tauri 2
 
 Frontend vanilla (`src/`: HTML/CSS/JS sin build step) + backend Rust mínimo
 (`src-tauri/`). Toda la lógica habla directo con el servidor (REST + WebSocket
@@ -70,8 +70,8 @@ El artefacto se llama `chatfriend-apk-release`.
   (botón para marcarla verificada). Solo amigos pueden DM, llamarse y verse
   en línea; la presencia dentro de un grupo también solo muestra amigos
   (lo filtra el servidor).
-- **Perfil**: foto de perfil (elegir imagen; se recorta cuadrada y se
-  reduce a máx. 512px JPEG en el cliente antes de subir; se puede quitar),
+- **Perfil**: foto de perfil (editor de recorte/zoom; se exporta JPEG
+  cuadrado de 512px en el cliente antes de subir; se puede quitar),
   nombre, mi ID grande con copiar, mi huella, explicación E2EE. La foto se
   muestra en Perfil, Amigos, Chats, cabecera de la conversación, presencia
   y junto al autor en grupos, con avatar de iniciales como respaldo. Solo
@@ -85,11 +85,30 @@ El artefacto se llama `chatfriend-apk-release`.
   reconexión automática (backoff 1s→30s), dedupe por id entre REST y WS.
   Si a un destinatario le falta clave pública, el envío se bloquea avisando
   quién es (nada se envía a medias ni en claro).
-- **Multimedia cifrada, solo dentro de la app**: la foto/video se cifra antes
-  de subir; en el chat aparece una tarjeta «🔒 Foto/Video cifrado» y al tocar
-  «Ver» se baja el blob cifrado, se descifra en memoria y se muestra en un
-  visor interno (el blob URL se revoca al cerrar). **No hay descarga, ni abrir
-  fuera, ni guardar en galería.**
+- **Multimedia cifrada, solo dentro de la app**: la foto/video/nota de voz se
+  cifra antes de subir; en el chat hay **vista previa** (foto/video) que se
+  descarga y abre en memoria al acercarse en pantalla (carga diferida) y al
+  tocarla se ve completa en el visor interno. **No hay URL pública, ni abrir
+  fuera, ni guardar en galería** (los documentos sí se pueden descargar ya
+  abiertos, solo si el usuario toca «Descargar»).
+- **Minimenu de anexar**: foto, video, cámara (`capture`), ubicación
+  (mensaje cifrado con coordenadas; «Ver en mapa» abre el mapa solo si el
+  usuario toca) y documento. Todo viaja con el mismo cifrado de archivos.
+- **Nota de voz**: botón de micrófono, graba con `MediaRecorder`, se envía
+  como archivo cifrado y se reproduce en el chat con duración.
+- **Mensajes efímeros** por conversación (normales / 1 h / 24 h / 7 días):
+  la expiración viaja como metadato para que el servidor borre las copias
+  vencidas y también dentro del mensaje cifrado para que el cliente lo
+  oculte al vencer, con marca discreta de cuánto falta. Límite honesto:
+  quien ya lo vio o le tomó captura lo conserva.
+- **Evento cercano en el chat**: si un evento de la conversación es en
+  menos de 24 h, aparece un banner con cuenta regresiva que lleva a Agenda.
+- **Foto de perfil con editor**: recorte con arrastre + zoom y guía
+  circular antes de subir el JPEG de 512px.
+- **Iconos Material** (SVG inline, sin CDN ni red) e indicadores simples
+  («Descargando…» / «Subiendo…» con spinner).
+- **Responsividad**: botones táctiles ≥44px, safe-areas, pantallas chicas,
+  tablet/escritorio con ancho máximo y navegación lateral en ≥1024px.
 - **Agenda en DM y en grupo**: crear/listar/borrar eventos con título y
   descripción cifrados; aviso visual + vibración + Notification al llegar
   `{tipo:"recordatorio"}` (se descifra la copia local para el aviso).
