@@ -58,7 +58,7 @@ const SERVIDOR = "https://chatfriend-vkob.onrender.com";
 // Versión de esta compilación. Debe coincidir con "version" en
 // app/src-tauri/tauri.conf.json: súbela en cada release o la
 // actualización automática no detectará la versión nueva.
-const VERSION_APP = "0.2.0";
+const VERSION_APP = "0.3.0";
 
 
 const LS = {
@@ -94,6 +94,14 @@ const estado = {
   urlsPreview: new Set(), // blob URLs de vistas previas (se revocan al salir)
   efimeroSegundos: 0,     // 0 = normal; >0 mensajes nuevos se borran solos
   eventoCercano: null,    // {evento, plano} próximo <24h para el banner
+  enLinea: false,         // WS abierto (o navegador en línea sin WS aún)
+  colaEnvio: [],          // mensajes de texto escritos sin conexión
+  procesandoCola: false,
+  reintentoColaMs: 2000,
+  temporizadorCola: null,
+  conversacionesCargadas: false, // primera carga (skeleton hasta entonces)
+  amigosCargados: false,
+  adminCargado: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -107,8 +115,89 @@ function el(tag, clase, texto) {
 
 function toast(texto, claseExtra) {
   const t = el("div", "toast" + (claseExtra ? " " + claseExtra : ""), texto);
+  t.title = "Toca o desliza para cerrar";
   $("toasts").appendChild(t);
-  setTimeout(() => t.remove(), 6000);
+  let cerrado = false;
+  const cerrar = (dx, dy) => {
+    if (cerrado) return;
+    cerrado = true;
+    clearTimeout(temporizador);
+    t.classList.remove("arrastrando");
+    t.classList.add("saliendo");
+    // Sale en la dirección del gesto (o hacia abajo si fue un toque).
+    t.style.transform = Math.abs(dx || 0) >= Math.abs(dy || 0) && dx
+      ? "translateX(" + (dx > 0 ? 120 : -120) + "%)"
+      : "translateY(24px)";
+    t.style.opacity = "0";
+    setTimeout(() => t.remove(), 230);
+  };
+  const temporizador = setTimeout(() => cerrar(0, 1), 6000);
+  // Deslizar con el dedo (o el ratón) para quitarlo; un toque también.
+  let arrastre = null;
+  t.addEventListener("pointerdown", (e) => {
+    arrastre = { id: e.pointerId, x: e.clientX, y: e.clientY, dx: 0, dy: 0 };
+    t.classList.add("arrastrando");
+    try { t.setPointerCapture(e.pointerId); } catch { /* sin captura: igual funciona */ }
+  });
+  t.addEventListener("pointermove", (e) => {
+    if (!arrastre || e.pointerId !== arrastre.id) return;
+    arrastre.dx = e.clientX - arrastre.x;
+    arrastre.dy = Math.max(0, e.clientY - arrastre.y); // solo hacia abajo
+    t.style.transform = "translate(" + arrastre.dx + "px," + arrastre.dy + "px)";
+    const avance = Math.min(1, Math.max(Math.abs(arrastre.dx) / 140, arrastre.dy / 90));
+    t.style.opacity = String(1 - avance * 0.7);
+  });
+  const soltar = (e) => {
+    if (!arrastre || e.pointerId !== arrastre.id) return;
+    const { dx, dy } = arrastre;
+    arrastre = null;
+    if (Math.abs(dx) > 56 || dy > 40) { cerrar(dx, dy); return; }
+    if (Math.abs(dx) < 6 && dy < 6) { cerrar(0, 1); return; } // toque = cerrar
+    // No alcanzó el umbral: vuelve a su sitio.
+    t.classList.remove("arrastrando");
+    t.style.transform = "";
+    t.style.opacity = "";
+  };
+  t.addEventListener("pointerup", soltar);
+  t.addEventListener("pointercancel", soltar);
+}
+
+/**
+ * Botón (o etiqueta-botón) en estado de carga: spinner + texto,
+ * deshabilitado. Devuelve la función para restaurarlo. Si ya estaba
+ * cargando devuelve una restauración vacía (no se pisa a sí mismo).
+ */
+function ponerCargando(botonEl, texto) {
+  if (!botonEl || botonEl.classList.contains("cargando")) return () => {};
+  const htmlOriginal = botonEl.innerHTML;
+  const estabaDeshabilitado = !!botonEl.disabled;
+  botonEl.classList.add("cargando");
+  botonEl.disabled = true;
+  botonEl.setAttribute("aria-busy", "true");
+  botonEl.replaceChildren(el("span", "spinner"));
+  if (texto) botonEl.appendChild(el("span", null, texto));
+  return () => {
+    botonEl.classList.remove("cargando");
+    botonEl.disabled = estabaDeshabilitado;
+    botonEl.removeAttribute("aria-busy");
+    botonEl.innerHTML = htmlOriginal;
+  };
+}
+
+/** Filas skeleton discretas mientras llega la primera carga de una lista. */
+function pintarSkeleton(lista, filas) {
+  if (!lista) return;
+  lista.replaceChildren();
+  for (let i = 0; i < (filas || 4); i++) {
+    const li = el("li", "skeleton");
+    li.setAttribute("aria-hidden", "true");
+    li.appendChild(el("span", "skeleton-avatar"));
+    const info = el("div", "sala-info");
+    info.appendChild(el("span", "skeleton-linea ancha"));
+    info.appendChild(el("span", "skeleton-linea corta"));
+    li.appendChild(info);
+    lista.appendChild(li);
+  }
 }
 
 function mostrarError(id, mensaje) {
@@ -122,6 +211,187 @@ function guardarSesion() {
   else localStorage.removeItem(LS.token);
   if (estado.usuario) localStorage.setItem(LS.usuario, JSON.stringify(estado.usuario));
   else localStorage.removeItem(LS.usuario);
+}
+
+// ───────────────── Caché local (acceso sin internet) ─────────────────
+// Con sesión guardada la app entra directo aunque el servidor no
+// responda: lista de conversaciones, amigos y últimos mensajes ya
+// descifrados viven en localStorage por usuario. Al reconectar se
+// refresca todo desde el servidor. Los mensajes escritos sin
+// conexión quedan en cola y se envían solos al volver la red.
+
+function claveCache(tipo, extra) {
+  return "chatfriend.cache." + tipo + "." +
+    (estado.usuario ? estado.usuario.id : "?") + (extra ? "." + extra : "");
+}
+function guardarCache(tipo, valor, extra) {
+  try { localStorage.setItem(claveCache(tipo, extra), JSON.stringify(valor)); }
+  catch { /* almacenamiento lleno: la caché es prescindible */ }
+}
+function leerCache(tipo, extra) {
+  try { return JSON.parse(localStorage.getItem(claveCache(tipo, extra)) || "null"); }
+  catch { return null; }
+}
+function claveConvCache(conv) {
+  if (!conv) return null;
+  return conv.modo === "sala" ? "sala" + conv.sala.id : "dm" + conv.amigo.id;
+}
+/** Foto serializable de la conversación para la cola de envío. */
+function fotoConversacion(conv) {
+  if (!conv) return null;
+  return conv.modo === "sala"
+    ? { modo: "sala", sala: { id: conv.sala.id, nombre: conv.sala.nombre, codigo: conv.sala.codigo } }
+    : { modo: "dm", amigo: { id: conv.amigo.id, nombre: conv.amigo.nombre,
+        clave_publica: conv.amigo.clave_publica || null,
+        tiene_foto: !!conv.amigo.tiene_foto, en_linea: !!conv.amigo.en_linea } };
+}
+function mismaConversacion(a, b) {
+  if (!a || !b || a.modo !== b.modo) return false;
+  return a.modo === "sala" ? a.sala.id === b.sala.id : a.amigo.id === b.amigo.id;
+}
+
+/** Indicador discreto de conexión (banner + punto de la barra). */
+function pintarConexion() {
+  const enLinea = estado.enLinea && navigator.onLine !== false;
+  const banner = $("banner-sin-conexion");
+  if (banner) banner.hidden = enLinea || !estado.usuario;
+  $("estado-conexion").classList.toggle("ok", enLinea);
+}
+function fijarEnLinea(valor) {
+  estado.enLinea = !!valor;
+  pintarConexion();
+  if (estado.enLinea) procesarColaEnvio();
+}
+
+// ───────────────── Cola de envío sin conexión ─────────────────
+
+function cargarColaEnvio() {
+  estado.colaEnvio = leerCache("cola") || [];
+}
+function guardarColaEnvio() {
+  guardarCache("cola", estado.colaEnvio);
+}
+function encolarTexto(texto) {
+  const item = {
+    id: "local-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
+    conv: fotoConversacion(estado.conversacion),
+    texto,
+    efimeroSegundos: estado.efimeroSegundos || 0,
+    creado_en: new Date().toISOString(),
+  };
+  estado.colaEnvio.push(item);
+  guardarColaEnvio();
+  pintarMensajePendiente(item);
+  return item;
+}
+function pintarMensajePendiente(item) {
+  if (!mismaConversacion(estado.conversacion, item.conv)) return;
+  if (document.querySelector('[data-cola-id="' + item.id + '"]')) return;
+  const burbuja = el("div", "mensaje propio pendiente");
+  burbuja.dataset.colaId = item.id;
+  burbuja.appendChild(el("div", "texto", item.texto));
+  const pie = el("div", "hora");
+  const reloj = el("span", "reloj");
+  reloj.appendChild(icono("timer", "chico"));
+  pie.appendChild(reloj);
+  pie.appendChild(el("span", null, "enviando…"));
+  burbuja.appendChild(pie);
+  $("mensajes").appendChild(burbuja);
+  bajarChat(true);
+}
+function pintarPendientesDeConversacion() {
+  for (const item of estado.colaEnvio) pintarMensajePendiente(item);
+}
+async function procesarColaEnvio() {
+  if (estado.procesandoCola || !estado.token || !estado.colaEnvio.length) return;
+  if (!estado.enLinea) return;
+  estado.procesandoCola = true;
+  try {
+    while (estado.colaEnvio.length) {
+      const item = estado.colaEnvio[0];
+      try {
+        await enviarPlanoCifrado({ texto: item.texto },
+          { conv: item.conv, efimeroSegundos: item.efimeroSegundos });
+      } catch (e) {
+        if (e.esRed) {
+          // Sigue sin red: reintento con backoff (2s → 60s máx).
+          clearTimeout(estado.temporizadorCola);
+          estado.temporizadorCola =
+            setTimeout(procesarColaEnvio, estado.reintentoColaMs);
+          estado.reintentoColaMs = Math.min(estado.reintentoColaMs * 2, 60000);
+          return;
+        }
+        // Error del servidor (ya no son amigos, etc.): no atascar la cola.
+        toast("No se pudo enviar un mensaje en cola: " + e.message);
+      }
+      estado.colaEnvio.shift();
+      guardarColaEnvio();
+      const nodo = document.querySelector('[data-cola-id="' + item.id + '"]');
+      if (nodo) nodo.remove();
+    }
+    estado.reintentoColaMs = 2000;
+  } finally {
+    estado.procesandoCola = false;
+  }
+}
+
+// ───────────────── Notificaciones del sistema ─────────────────
+// Sin FCM (decisión de Diego): solo se puede avisar con la app viva
+// (abierta o en segundo plano sin que Android la mate). La vía buena
+// en Android es el plugin de notificaciones de Tauri; la Notification
+// API del WebView no funciona en Android (por eso antes no llegaba
+// nada: solo había toast con la app abierta y Notification para
+// recordatorios). Con la app cerrada no llega nada sin FCM: la
+// solución real es el servicio persistente de la versión Kotlin.
+
+async function pedirPermisoNotificaciones() {
+  const invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+  if (invoke) {
+    try {
+      const concedido = await invoke("plugin:notification|is_permission_granted");
+      if (!concedido) await invoke("plugin:notification|request_permission");
+      return;
+    } catch { /* sin plugin: probar la API web */ }
+  }
+  if ("Notification" in window && Notification.permission === "default") {
+    Notification.requestPermission().catch(() => {});
+  }
+}
+
+async function notificarSistema(titulo, cuerpo) {
+  if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+  const invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+  if (invoke) {
+    try {
+      await invoke("plugin:notification|notify", {
+        options: { title: titulo, body: cuerpo || "" },
+      });
+      return true;
+    } catch { /* caer a la API web */ }
+  }
+  if ("Notification" in window && Notification.permission === "granted") {
+    try { new Notification(titulo, { body: cuerpo || "" }); return true; }
+    catch { /* WebView sin soporte */ }
+  }
+  return false;
+}
+
+/** Pitido corto para llamada entrante (si el WebView lo permite). */
+function sonarTimbre() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    const ctx = new Ctx();
+    const osc = ctx.createOscillator();
+    const ganancia = ctx.createGain();
+    osc.frequency.value = 880;
+    ganancia.gain.setValueAtTime(0.12, ctx.currentTime);
+    ganancia.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.7);
+    osc.connect(ganancia).connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.7);
+    osc.onended = () => ctx.close().catch(() => {});
+  } catch { /* sin audio: queda la vibración */ }
 }
 
 function formatearHora(iso) {
@@ -438,7 +708,10 @@ async function enviarAuth(evento) {
   const nombre = $("auth-nombre").value.trim();
   const clave = $("auth-clave").value;
   const botonEnviar = $("auth-boton");
-  botonEnviar.disabled = true;
+  const restaurarBoton = ponerCargando(botonEnviar,
+    estado.modoAuth === "login" ? "Entrando…" : "Creando cuenta…");
+  $("tab-login").disabled = true;
+  $("tab-registro").disabled = true;
   mostrarError("auth-error", "");
   // Sin token viejo en la petición de login/registro.
   estado.token = null;
@@ -458,7 +731,9 @@ async function enviarAuth(evento) {
   } catch (e) {
     mostrarError("auth-error", e.message);
   } finally {
-    botonEnviar.disabled = false;
+    restaurarBoton();
+    $("tab-login").disabled = false;
+    $("tab-registro").disabled = false;
   }
 }
 
@@ -472,6 +747,12 @@ function cerrarSesion() {
   estado.amigosDatos = { amigos: [], recibidas: [], enviadas: [] };
   estado.miClavePublica = null;
   estado.miHuella = "";
+  estado.colaEnvio = [];
+  estado.conversacionesCargadas = false;
+  estado.amigosCargados = false;
+  estado.adminCargado = false;
+  estado.enLinea = false;
+  pintarConexion();
   for (const id of [...cacheFotos.keys()]) invalidarFotoPerfil(id);
   pintarIconoPerfilNav();
   guardarSesion();
@@ -487,7 +768,9 @@ function cerrarSesion() {
  * aprobado, asegura la identidad de cifrado y registra la clave pública.
  */
 async function entrarApp() {
-  if (estado.token) {
+  const sesionAprobada = estado.token && estado.usuario &&
+    estado.usuario.estado === "aprobado";
+  if (estado.token && !sesionAprobada) {
     try {
       estado.usuario = await api("/api/yo");
       guardarSesion();
@@ -503,8 +786,18 @@ async function entrarApp() {
         mostrarError("auth-error", e.message);
         return;
       }
-      toast(e.message); // sin red: seguimos con la sesión guardada
     }
+  } else if (sesionAprobada) {
+    // Acceso sin internet: entrar directo con la sesión guardada y
+    // refrescar /api/yo en segundo plano. Si el token ya no vale,
+    // api() cierra la sesión; si no hay red, no pasa nada.
+    api("/api/yo").then((usuario) => {
+      estado.usuario = usuario;
+      guardarSesion();
+      $("nav-admin").hidden = !usuario.es_admin;
+      pintarIconoPerfilNav();
+      prepararCripto().catch(() => {});
+    }).catch(() => {});
   }
   if (!estado.usuario) {
     mostrarVista("auth");
@@ -528,22 +821,29 @@ async function entrarApp() {
   try {
     await prepararCripto();
   } catch (e) {
-    mostrarVista("auth");
-    mostrarError("auth-error", e.message);
-    return;
+    if (!e.esRed) {
+      mostrarVista("auth");
+      mostrarError("auth-error", e.message);
+      return;
+    }
+    // Sin red y clave sin registrar aún: se entra igual (caché y cola);
+    // el registro se reintenta al refrescar /api/yo.
   }
 
   cargarRegistroClaves();
+  cargarColaEnvio();
+  estado.conversaciones = leerCache("conversaciones") || [];
+  const amigosCache = leerCache("amigos");
+  if (amigosCache) estado.amigosDatos = amigosCache;
   $("nav-admin").hidden = !estado.usuario.es_admin;
   pintarIconoPerfilNav();
   mostrarVista("principal");
+  pintarConexion();
   conectarWS();
   cambiarSeccion("chats");
   cargarAmigos(); // insignia de solicitudes + huellas
   buscarActualizacion(false); // aviso si hay versión nueva, en silencio si falla
-  if ("Notification" in window && Notification.permission === "default") {
-    Notification.requestPermission().catch(() => {});
-  }
+  pedirPermisoNotificaciones();
 }
 
 /** Asegura identidad ECDH local y registra la clave pública si hace falta. */
@@ -554,10 +854,15 @@ async function prepararCripto() {
 
   const registrada = estado.usuario.clave_publica;
   if (!mismaClave(registrada, estado.miClavePublica)) {
-    estado.usuario = await api("/api/clave-publica", {
-      method: "POST",
-      body: { clave_publica: estado.miClavePublica },
-    });
+    try {
+      estado.usuario = await api("/api/clave-publica", {
+        method: "POST",
+        body: { clave_publica: estado.miClavePublica },
+      });
+    } catch (e) {
+      if (e.esRed) return; // offline: se registra al reconectar
+      throw e;
+    }
     guardarSesion();
     if (registrada && identidad.esNueva) {
       toast("Se creó una clave de cifrado nueva en este dispositivo. " +
@@ -572,7 +877,7 @@ async function prepararCripto() {
 
 async function comprobarEstado() {
   const botonComprobar = $("btn-comprobar-estado");
-  botonComprobar.disabled = true;
+  const restaurarComprobar = ponerCargando(botonComprobar, "Comprobando…");
   mostrarError("espera-error", "");
   try {
     estado.usuario = await api("/api/yo");
@@ -590,7 +895,7 @@ async function comprobarEstado() {
   } catch (e) {
     if (e.status !== 401) mostrarError("espera-error", e.message);
   } finally {
-    botonComprobar.disabled = false;
+    restaurarComprobar();
   }
 }
 
@@ -615,7 +920,7 @@ function compararVersiones(a, b) {
 
 async function buscarActualizacion(manual) {
   const boton = $("btn-buscar-actualizacion");
-  if (manual && boton) boton.disabled = true;
+  const restaurarBoton = manual && boton ? ponerCargando(boton, "Buscando…") : () => {};
   try {
     const r = await fetch(SERVIDOR + "/api/version");
     if (!r.ok) throw new Error("El servidor respondió " + r.status + ".");
@@ -630,7 +935,7 @@ async function buscarActualizacion(manual) {
   } catch (e) {
     if (manual) toast("No se pudo buscar actualización: " + e.message);
   } finally {
-    if (manual && boton) boton.disabled = false;
+    restaurarBoton();
   }
 }
 
@@ -691,14 +996,19 @@ async function cambiarFotoPerfil(evento) {
     toast("Elige una imagen para tu foto de perfil.");
     return;
   }
+  const etiquetaFoto = document.querySelector('label[for="input-foto-perfil"]');
+  const restaurarEtiqueta = ponerCargando(etiquetaFoto, "Abriendo…");
   try {
     await abrirEditorRecorte(archivo);
   } catch (e) {
     toast("No se pudo abrir la imagen: " + e.message);
+  } finally {
+    restaurarEtiqueta();
   }
 }
 
 async function quitarFotoPerfil() {
+  const restaurarBoton = ponerCargando($("btn-quitar-foto"), "Quitando…");
   try {
     estado.usuario = await api("/api/foto-perfil", {
       method: "POST",
@@ -710,6 +1020,8 @@ async function quitarFotoPerfil() {
     toast("Foto de perfil quitada.");
   } catch (e) {
     toast(e.message);
+  } finally {
+    restaurarBoton();
   }
 }
 
@@ -763,30 +1075,35 @@ function limitarRecorte() {
 }
 async function confirmarRecorte() {
   if (!recorte.img) return;
+  const restaurarBoton = ponerCargando($("btn-usar-recorte"), "Guardando…");
+  $("btn-cancelar-recorte").disabled = true;
   const origen = $("recorte-lienzo");
   const destino = document.createElement("canvas");
   destino.width = 512; destino.height = 512;
   destino.getContext("2d").drawImage(origen, 0, 0, 512, 512);
-  const blob = await new Promise((r) => destino.toBlob(r, "image/jpeg", 0.85));
-  $("modal-recorte").hidden = true;
-  recorte.img = null;
-  if (!blob) { toast("No se pudo procesar la imagen."); return; }
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  let binario = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    binario += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  }
   try {
+    const blob = await new Promise((r) => destino.toBlob(r, "image/jpeg", 0.85));
+    if (!blob) { toast("No se pudo procesar la imagen."); return; }
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let binario = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binario += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
     estado.usuario = await api("/api/foto-perfil", {
       method: "POST",
       body: { foto_base64: btoa(binario) },
     });
+    $("modal-recorte").hidden = true;
+    recorte.img = null;
     guardarSesion();
     invalidarFotoPerfil(estado.usuario.id);
     pintarPerfil();
     toast("Foto de perfil actualizada. Solo la ven tus amigos.");
   } catch (e) {
     toast("No se pudo subir la foto: " + e.message);
+  } finally {
+    restaurarBoton();
+    $("btn-cancelar-recorte").disabled = false;
   }
 }
 function conectarEditorRecorte() {
@@ -829,17 +1146,49 @@ function conectarEditorRecorte() {
 
 async function cargarConversaciones() {
   if (!estado.token) return;
+  pintarConversaciones(); // caché local primero (offline se ve igual)
+  if (!estado.conversacionesCargadas && !estado.conversaciones.length) {
+    // Primera carga sin caché: skeleton en vez de lista vacía.
+    pintarSkeleton($("lista-grupos"), 3);
+    $("grupos-vacio").hidden = true;
+    const listaChats = $("lista-conversaciones");
+    for (let i = 0; i < 3; i++) {
+      const li = el("li", "skeleton");
+      li.setAttribute("aria-hidden", "true");
+      li.appendChild(el("span", "skeleton-avatar"));
+      const info = el("div", "sala-info");
+      info.appendChild(el("span", "skeleton-linea ancha"));
+      info.appendChild(el("span", "skeleton-linea corta"));
+      li.appendChild(info);
+      listaChats.appendChild(li);
+    }
+    $("chats-vacio").hidden = true;
+  }
   try {
     estado.conversaciones = await api("/api/conversaciones") || [];
+    guardarCache("conversaciones", estado.conversaciones);
     mostrarError("chats-error", "");
   } catch (e) {
-    if (e.status !== 401) mostrarError("chats-error", e.message);
+    // Sin red: se queda la caché y el banner lo indica; sin caché, error.
+    if (e.status !== 401 && !estado.conversaciones.length) {
+      mostrarError("chats-error", e.message);
+    }
   }
+  estado.conversacionesCargadas = true;
   pintarConversaciones();
 }
 
 function pintarConversaciones() {
-  const ordenadas = [...estado.conversaciones].sort((a, b) =>
+  const lista = [...estado.conversaciones];
+  if (estado.usuario &&
+      !lista.some((c) => c.tipo === "dm" && c.id === estado.usuario.id)) {
+    lista.push({
+      tipo: "dm", id: estado.usuario.id, nombre: estado.usuario.nombre,
+      codigo: null, tiene_foto: !!estado.usuario.tiene_foto,
+      en_linea: true, ultimo_mensaje_en: null,
+    });
+  }
+  const ordenadas = lista.sort((a, b) =>
     String(b.ultimo_mensaje_en || "").localeCompare(String(a.ultimo_mensaje_en || "")));
   pintarListaConversaciones(
     $("lista-conversaciones"), $("chats-vacio"),
@@ -881,6 +1230,14 @@ function pintarListaConversaciones(lista, vacio, conversaciones) {
 async function abrirConversacionDeLista(conv) {
   if (conv.tipo === "grupo") {
     abrirSala({ id: conv.id, nombre: conv.nombre, codigo: conv.codigo });
+    return;
+  }
+  if (estado.usuario && conv.id === estado.usuario.id) {
+    abrirDM({
+      id: estado.usuario.id, nombre: estado.usuario.nombre,
+      clave_publica: estado.miClavePublica,
+      tiene_foto: !!estado.usuario.tiene_foto, en_linea: true,
+    });
     return;
   }
   // DM: conv.id es el id del amigo; su clave pública viene de Amigos
@@ -935,6 +1292,12 @@ async function unirseGrupo(evento) {
 
 async function cargarAmigos() {
   if (!estado.token) return;
+  const sinDatos = !estado.amigosDatos.amigos.length &&
+    !estado.amigosDatos.recibidas.length && !estado.amigosDatos.enviadas.length;
+  if (!estado.amigosCargados && sinDatos) {
+    pintarSkeleton($("lista-amigos"), 4);
+    $("amigos-vacio").hidden = true;
+  }
   try {
     const datos = await api("/api/amigos");
     estado.amigosDatos = {
@@ -942,11 +1305,13 @@ async function cargarAmigos() {
       recibidas: datos.recibidas || [],
       enviadas: datos.enviadas || [],
     };
+    guardarCache("amigos", estado.amigosDatos);
     await registrarClavesVistas(estado.amigosDatos.amigos);
     await registrarClavesVistas(estado.amigosDatos.recibidas.map((s) => s.usuario));
   } catch (e) {
-    if (e.status !== 401) toast(e.message);
+    if (e.status !== 401 && !e.esRed) toast(e.message);
   }
+  estado.amigosCargados = true;
   pintarAmigos();
   actualizarBotonLlamarDM();
 }
@@ -1165,27 +1530,43 @@ async function eliminarAmigo(amigo) {
 
 async function cargarAdmin() {
   if (!estado.usuario || !estado.usuario.es_admin) return;
+  if (!estado.adminCargado && !estado.usuariosAdmin.length) {
+    pintarSkeleton($("lista-pendientes"), 2);
+    pintarSkeleton($("lista-usuarios"), 4);
+    $("pendientes-vacio").hidden = true;
+  }
   try {
     estado.usuariosAdmin = await api("/api/admin/usuarios") || [];
     mostrarError("admin-error", "");
   } catch (e) {
     if (e.status !== 401) mostrarError("admin-error", e.message);
   }
+  estado.adminCargado = true;
   pintarAdmin();
 }
 
 function accionesAdmin(usuario) {
   if (estado.usuario && usuario.id === estado.usuario.id) return [];
   const acciones = [];
-  const hacer = (accion, texto, clase) => boton(texto, clase + " pequeno", async () => {
-    try {
-      await api("/api/admin/usuarios/" + usuario.id + "/" + accion, { method: "POST" });
-      toast(usuario.nombre + ": " + texto.toLowerCase() + " ✓");
-      await cargarAdmin();
-    } catch (e) {
-      toast(e.message);
-    }
-  });
+  const textosCargando = {
+    aprobar: "Aprobando…", rechazar: "Rechazando…",
+    desactivar: "Desactivando…", activar: "Activando…",
+  };
+  const hacer = (accion, texto, clase) => {
+    const b = boton(texto, clase + " pequeno", async () => {
+      const restaurarBoton = ponerCargando(b, textosCargando[accion] || "Guardando…");
+      try {
+        await api("/api/admin/usuarios/" + usuario.id + "/" + accion, { method: "POST" });
+        toast(usuario.nombre + ": " + texto.toLowerCase() + " ✓");
+        await cargarAdmin();
+      } catch (e) {
+        toast(e.message);
+      } finally {
+        restaurarBoton();
+      }
+    });
+    return b;
+  };
   if (usuario.estado === "pendiente") {
     acciones.push(hacer("aprobar", "Aprobar", "exito"));
     acciones.push(hacer("rechazar", "Rechazar", "peligro"));
@@ -1224,6 +1605,8 @@ function pintarAdmin() {
 }
 
 async function generarInvitacion() {
+  const restaurarBoton = ponerCargando(
+    $("btn-generar-invitacion"), "Generando…");
   try {
     const datos = await api("/api/admin/invitaciones", { method: "POST" });
     $("invitacion-codigo").textContent = datos.codigo;
@@ -1235,6 +1618,8 @@ async function generarInvitacion() {
     toast("Código de invitación generado.");
   } catch (e) {
     mostrarError("admin-error", e.message);
+  } finally {
+    restaurarBoton();
   }
 }
 
@@ -1278,7 +1663,7 @@ function conectarWS() {
 
   ws.onopen = () => {
     estado.wsReintentoMs = 1000;
-    $("estado-conexion").classList.add("ok");
+    fijarEnLinea(true); // también vacía la cola de envío
     const conv = estado.conversacion;
     if (conv && conv.modo === "sala") {
       enviarWS({ tipo: "entrar_sala", sala_id: conv.sala.id });
@@ -1290,7 +1675,7 @@ function conectarWS() {
     manejarEventoWS(datos);
   };
   ws.onclose = () => {
-    $("estado-conexion").classList.remove("ok");
+    fijarEnLinea(false);
     if (estado.ws === ws) estado.ws = null;
     if (estado.wsCierreManual || !estado.token) return;
     // Reconexión automática con backoff exponencial (1s → 30s máx).
@@ -1305,7 +1690,7 @@ function desconectarWS() {
   estado.wsCierreManual = true;
   if (estado.ws) estado.ws.close();
   estado.ws = null;
-  $("estado-conexion").classList.remove("ok");
+  fijarEnLinea(false);
 }
 
 function enviarWS(objeto) {
@@ -1341,15 +1726,18 @@ function manejarEventoWS(datos) {
     case "mensaje": {
       const mensaje = datos.mensaje;
       if (!mensaje) break;
-      if (mensajeEsDeConversacionAbierta(mensaje)) {
+      const abierta = mensajeEsDeConversacionAbierta(mensaje);
+      if (abierta) {
         pintarMensaje(mensaje, true);
       } else {
-        // Otra conversación: reordenar la lista de Chats por actividad y
-        // avisar sin contenido (ni texto ni remitente en el toast).
         cargarConversaciones();
-        if (estado.usuario && mensaje.autor_id !== estado.usuario.id) {
-          toast("Mensaje nuevo");
-        }
+      }
+      // Aviso del sistema si no estás mirando esa conversación (o la
+      // app está en segundo plano pero viva). Sin FCM: con la app
+      // cerrada no llega nada.
+      if (estado.usuario && mensaje.autor_id !== estado.usuario.id &&
+          (!abierta || document.hidden)) {
+        avisarMensajeNuevo(mensaje);
       }
       break;
     }
@@ -1396,8 +1784,25 @@ function manejarEventoWS(datos) {
 
 // ───────────────── Conversación (grupo o DM) ─────────────────
 
-function contextoMensajes() {
-  const conv = estado.conversacion;
+async function avisarMensajeNuevo(mensaje) {
+  let cuerpo = "Mensaje nuevo";
+  try {
+    const plano = await descifrarMensaje(mensaje);
+    if (plano) {
+      cuerpo = plano.texto ? String(plano.texto).slice(0, 120)
+        : plano.tipo === "ubicacion" ? "Ubicación"
+        : plano.esNotaVoz ? "Nota de voz"
+        : (plano.mime || "").startsWith("image/") ? "Foto"
+        : (plano.mime || "").startsWith("video/") ? "Video"
+        : "Archivo";
+    }
+  } catch { /* sin descifrar: aviso genérico */ }
+  const llego = await notificarSistema(mensaje.autor_nombre || "Chatfriends", cuerpo);
+  if (!llego && !document.hidden) toast("Mensaje nuevo");
+}
+
+function contextoMensajes(convOpt) {
+  const conv = convOpt || estado.conversacion;
   if (conv.modo === "sala") return "sala:" + conv.sala.id;
   const a = estado.usuario.id;
   const b = conv.amigo.id;
@@ -1412,8 +1817,8 @@ function contextoEventos() {
   return "evento:dm:" + Math.min(a, b) + ":" + Math.max(a, b);
 }
 
-function rutaConversacion(recurso) {
-  const conv = estado.conversacion;
+function rutaConversacion(recurso, convOpt) {
+  const conv = convOpt || estado.conversacion;
   return conv.modo === "sala"
     ? "/api/salas/" + conv.sala.id + "/" + recurso
     : "/api/dm/" + conv.amigo.id + "/" + recurso;
@@ -1427,7 +1832,10 @@ function prepararVistaConversacion() {
   cargarEfimero();
   $("banner-evento").hidden = true;
   estado.eventoCercano = null;
-  $("mensajes").replaceChildren();
+  const cargando = el("div", "cargando-mensajes");
+  cargando.appendChild(el("span", "spinner"));
+  cargando.appendChild(el("span", null, "Cargando mensajes…"));
+  $("mensajes").replaceChildren(cargando);
   $("lista-eventos").replaceChildren();
   mostrarVista("sala");
   cambiarPanel("chat");
@@ -1460,7 +1868,8 @@ async function abrirDM(amigo) {
   $("pestanas-sala").hidden = false; // Chat + Agenda también en DM
   $("pestana-llamadas").hidden = true; // presencia/llamar: botón en cabecera
   $("btn-copiar-codigo-sala").hidden = true;
-  $("btn-llamar-dm").hidden = false;
+  $("btn-llamar-dm").hidden =
+    !!estado.usuario && amigo.id === estado.usuario.id;
   actualizarBotonLlamarDM();
   prepararVistaConversacion();
   await registrarClaveVista(amigo);
@@ -1472,7 +1881,9 @@ function pintarMetaDM() {
   const conv = estado.conversacion;
   if (!conv || conv.modo !== "dm") return;
   $("sala-meta").textContent =
-    conv.amigo.en_linea ? "en línea" : "sin conexión";
+    estado.usuario && conv.amigo.id === estado.usuario.id
+      ? ""
+      : conv.amigo.en_linea ? "en línea" : "sin conexión";
 }
 
 function actualizarBotonLlamarDM() {
@@ -1482,6 +1893,11 @@ function actualizarBotonLlamarDM() {
   // En línea según la lista de amigos más reciente, si la tenemos.
   const fresco = estado.amigosDatos.amigos.find((a) => a.id === conv.amigo.id);
   if (fresco) conv.amigo.en_linea = fresco.en_linea;
+  if (estado.usuario && conv.amigo.id === estado.usuario.id) {
+    btn.disabled = true;
+    pintarMetaDM();
+    return;
+  }
   btn.disabled = !conv.amigo.en_linea || llamada.estado !== "libre";
   btn.title = conv.amigo.en_linea ? "Llamar" : "Sin conexión";
   pintarMetaDM();
@@ -1524,25 +1940,33 @@ async function cargarMiembros() {
  * fresca: miembros del grupo, o [yo, amigo] en DM. Lanza con mensaje claro
  * si a alguien le falta clave (no se envía nada a medias).
  */
-async function obtenerDestinatarios() {
-  const conv = estado.conversacion;
+async function obtenerDestinatarios(convOpt) {
+  const conv = convOpt || estado.conversacion;
   let destinatarios;
   if (conv.modo === "sala") {
-    destinatarios = await cargarMiembros();
+    destinatarios = mismaConversacion(conv, estado.conversacion)
+      ? await cargarMiembros()
+      : await api("/api/salas/" + conv.sala.id + "/miembros") || [];
     if (!destinatarios.length) {
       throw new Error("No se pudieron cargar los miembros del grupo.");
     }
+    await registrarClavesVistas(destinatarios);
+  } else if (conv.amigo.id === estado.usuario.id) {
+    destinatarios = [
+      { id: estado.usuario.id, nombre: estado.usuario.nombre, clave_publica: estado.miClavePublica },
+    ];
   } else {
-    // Clave fresca del amigo desde Amigos (pudo cambiar de dispositivo);
-    // si ya no aparece como amigo aceptado, no se envía nada.
+    // Clave fresca del amigo desde Amigos (pudo cambiar de dispositivo).
+    // Sin red se usa la cacheada; con red, si ya no es amigo no se envía.
     await cargarAmigos();
     const fresco = estado.amigosDatos.amigos.find((a) => a.id === conv.amigo.id);
-    if (!fresco) {
+    if (fresco) {
+      conv.amigo = { ...conv.amigo, ...fresco };
+    } else if (estado.enLinea) {
       throw new Error("Ya no son amigos: no se puede enviar el mensaje.");
     }
-    conv.amigo = { ...conv.amigo, ...fresco };
     await registrarClaveVista(conv.amigo);
-    pintarMetaDM();
+    if (mismaConversacion(conv, estado.conversacion)) pintarMetaDM();
     destinatarios = [
       { id: estado.usuario.id, nombre: estado.usuario.nombre, clave_publica: estado.miClavePublica },
       conv.amigo,
@@ -1565,14 +1989,39 @@ async function obtenerDestinatarios() {
 
 async function cargarMensajes() {
   if (!estado.conversacion) return;
+  const conv = estado.conversacion;
+  // Últimos mensajes descifrados en caché: se ven sin internet.
+  const cache = leerCache("mensajes", claveConvCache(conv)) || [];
+  for (const m of cache) pintarMensaje(m, false);
+  await estado.colaPintado;
+  if (estado.conversacion !== conv) return;
+  if (cache.length) quitarCargandoMensajes();
+  bajarChat(false);
+  pintarPendientesDeConversacion();
   try {
     const mensajes = await api(rutaConversacion("mensajes")) || [];
+    if (estado.conversacion !== conv) return;
+    if (cache.length) {
+      // Repintar desde el servidor para no duplicar ni desordenar.
+      estado.mensajesVistos = new Set();
+      $("mensajes").replaceChildren();
+    }
     for (const m of mensajes) pintarMensaje(m, false);
     await estado.colaPintado;
+    if (estado.conversacion !== conv) return;
     bajarChat(false);
+    pintarPendientesDeConversacion();
   } catch (e) {
-    if (e.status !== 401) toast(e.message);
+    if (e.status !== 401 && !e.esRed) toast(e.message);
+    // Sin red: quedan la caché y los pendientes; el banner lo indica.
+  } finally {
+    if (estado.conversacion === conv) quitarCargandoMensajes();
   }
+}
+
+function quitarCargandoMensajes() {
+  const nodo = document.querySelector("#mensajes .cargando-mensajes");
+  if (nodo) nodo.remove();
 }
 
 /**
@@ -1581,6 +2030,7 @@ async function cargarMensajes() {
  * (clave distinta, autor desconocido, copia manipulada…).
  */
 async function descifrarMensaje(mensaje) {
+  if (mensaje.plano_cache) return mensaje.plano_cache; // caché offline
   if (!mensaje.iv || !mensaje.ciphertext) return null;
   let contexto;
   if (mensaje.sala_id != null) {
@@ -1648,6 +2098,19 @@ function pintarMensaje(mensaje, enVivo) {
 
     const plano = await descifrarMensaje(mensaje);
     if (estado.conversacion !== convAlPintar) return;
+    if (plano && !mensaje.plano_cache) {
+      const clave = claveConvCache(convAlPintar);
+      const previos = (leerCache("mensajes", clave) || [])
+        .filter((m) => m.id !== mensaje.id);
+      previos.push({
+        id: mensaje.id, autor_id: mensaje.autor_id,
+        autor_nombre: mensaje.autor_nombre, sala_id: mensaje.sala_id,
+        dm_con: mensaje.dm_con, tipo: mensaje.tipo,
+        archivo_id: mensaje.archivo_id, creado_en: mensaje.creado_en,
+        expira_en: mensaje.expira_en, plano_cache: plano,
+      });
+      guardarCache("mensajes", previos.slice(-100), clave);
+    }
     const expira = mensaje.expira_en || (plano && plano.expira_en);
     if (expira && new Date(expira) <= new Date()) return; // ya venció
     if (!plano) {
@@ -1691,10 +2154,20 @@ async function enviarTexto(evento) {
   const btnEnviar = $("btn-enviar");
   btnEnviar.disabled = true;
   try {
+    if (!estado.enLinea || navigator.onLine === false) {
+      encolarTexto(texto); // se envía solo al reconectar
+      input.value = "";
+      return;
+    }
     await enviarPlanoCifrado({ texto });
     input.value = "";
   } catch (e) {
-    toast(e.message); // el texto se queda en el input para reintentar
+    if (e.esRed) {
+      encolarTexto(texto);
+      input.value = "";
+    } else {
+      toast(e.message); // el texto se queda en el input para reintentar
+    }
   } finally {
     btnEnviar.disabled = false;
   }
@@ -1876,25 +2349,56 @@ function formatearDuracion(segundos) {
   return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
 }
 
-async function enviarPlanoCifrado(planoObj) {
-  const destinatarios = await obtenerDestinatarios();
-  const expira = expiraEnNuevo();
+async function enviarPlanoCifrado(planoObj, opciones = {}) {
+  const conv = opciones.conv || estado.conversacion;
+  const destinatarios = await obtenerDestinatarios(conv);
+  const segundos = opciones.efimeroSegundos != null
+    ? opciones.efimeroSegundos : estado.efimeroSegundos;
+  const expira = segundos
+    ? new Date(Date.now() + segundos * 1000).toISOString() : null;
   if (expira) planoObj.expira_en = expira;
   const copias = await Cripto.cifrarParaDestinatarios(
-    JSON.stringify(planoObj), destinatarios, contextoMensajes());
+    JSON.stringify(planoObj), destinatarios, contextoMensajes(conv));
   const body = { copias };
-  if (expira) body.duracion_segundos = estado.efimeroSegundos; // solo uno: el servidor rechaza ambos
-  const mensaje = await api(rutaConversacion("mensajes"), { method: "POST", body });
-  pintarMensaje(mensaje, true);
+  if (expira) body.duracion_segundos = segundos; // solo uno: el servidor rechaza ambos
+  const mensaje = await api(rutaConversacion("mensajes", conv),
+    { method: "POST", body });
+  if (mismaConversacion(conv, estado.conversacion)) pintarMensaje(mensaje, true);
   cargarConversaciones();
   return mensaje;
 }
 
+function pintarBurbujaSubiendo(nombre, mime, extra) {
+  const conv = estado.conversacion;
+  const burbuja = el("div", "mensaje propio pendiente subiendo-burbuja");
+  const fila = el("div", "fila-subiendo");
+  fila.appendChild(el("span", "spinner"));
+  const que = extra && extra.esNotaVoz ? "nota de voz"
+    : (mime || "").startsWith("image/") ? "foto"
+    : (mime || "").startsWith("video/") ? "video"
+    : (mime || "").startsWith("audio/") ? "audio" : "archivo";
+  const info = el("div", "info-archivo");
+  info.appendChild(el("div", "titulo-archivo", "Subiendo " + que + "…"));
+  if (nombre && !(extra && extra.esNotaVoz)) {
+    info.appendChild(el("div", "nombre-archivo", nombre));
+  }
+  fila.appendChild(info);
+  burbuja.appendChild(fila);
+  if (mismaConversacion(estado.conversacion, conv)) {
+    quitarCargandoMensajes();
+    $("mensajes").appendChild(burbuja);
+    bajarChat(true);
+  }
+  return burbuja;
+}
+
 async function subirBlobCifrado(blob, nombre, mime, extra) {
   if (!estado.conversacion) return;
+  const conv = estado.conversacion;
   $("subiendo").hidden = false;
+  const burbujaSubiendo = pintarBurbujaSubiendo(nombre, mime, extra);
   try {
-    const destinatarios = await obtenerDestinatarios();
+    const destinatarios = await obtenerDestinatarios(conv);
     const { bytesCifrados, claveArchivoB64, ivArchivoB64 } =
       await Cripto.cifrarArchivo(await blob.arrayBuffer());
     const expira = expiraEnNuevo();
@@ -1904,18 +2408,22 @@ async function subirBlobCifrado(blob, nombre, mime, extra) {
     };
     if (expira) plano.expira_en = expira;
     const copias = await Cripto.cifrarParaDestinatarios(
-      JSON.stringify(plano), destinatarios, contextoMensajes());
+      JSON.stringify(plano), destinatarios, contextoMensajes(conv));
     const formData = new FormData();
     formData.append("archivo",
       new Blob([bytesCifrados], { type: "application/octet-stream" }), "cifrado.bin");
     formData.append("copias", JSON.stringify(copias));
     if (expira) formData.append("duracion_segundos", String(estado.efimeroSegundos));
-    const mensaje = await api(rutaConversacion("archivos"), {
+    const mensaje = await api(rutaConversacion("archivos", conv), {
       method: "POST", body: formData,
     });
-    pintarMensaje(mensaje, true);
+    burbujaSubiendo.remove();
+    if (mismaConversacion(estado.conversacion, conv)) {
+      pintarMensaje(mensaje, true);
+    }
     cargarConversaciones();
   } catch (e) {
+    burbujaSubiendo.remove();
     toast("No se pudo subir: " + e.message);
   } finally {
     $("subiendo").hidden = true;
@@ -2220,10 +2728,7 @@ async function avisarRecordatorio(evento) {
   const titulo = plano && plano.titulo ? plano.titulo : "Evento";
   const cuando = evento && evento.fecha_hora ? cuandoEs(evento.fecha_hora) : "";
   toast("Recordatorio: " + titulo + (cuando ? " (" + cuando + ")" : ""), "recordatorio");
-  if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
-  if ("Notification" in window && Notification.permission === "granted") {
-    new Notification(titulo, { body: cuando || "Recordatorio de tu conversación" });
-  }
+  notificarSistema(titulo, cuando || "Recordatorio");
   const conv = estado.conversacion;
   if (conv && evento &&
       ((conv.modo === "sala" && evento.sala_id === conv.sala.id) ||
@@ -2274,19 +2779,43 @@ function pintarPresencia() {
 // ambos intercambian candidatos ICE ("ice") hasta conectar el audio.
 // El audio va cifrado por WebRTC (DTLS-SRTP) entre los dos dispositivos.
 //
-// STUN público de Google: basta para descubrir la IP pública en la mayoría
-// de redes domésticas. OJO: entre redes distintas con NAT simétrico / CGNAT
-// (muy común en datos móviles) la llamada NO conectará solo con STUN: para
-// producción hace falta un servidor TURN propio (p. ej. coturn) con
-// credenciales, añadido a iceServers. Queda fuera de este prototipo.
+// ICE: se pide a GET /api/ice antes de llamar (el servidor decide:
+// ICE_SERVERS_JSON o, por defecto, STUN de Google + TURN público de
+// OpenRelay para atravesar NAT simétrico/CGNAT, típico en datos
+// móviles; solo con STUN la llamada no conectaba entre redes
+// distintas). OpenRelay es para pruebas; para uso serio, TURN propio
+// (coturn) en ICE_SERVERS_JSON de Render. Si /api/ice falla, fallback
+// local con la misma lista por defecto.
 
-const CONFIG_RTC = {
-  iceServers: [
-    { urls: "stun:stun.l.google.com:19302" },
-    { urls: "stun:stun1.l.google.com:19302" },
-    // TODO(producción): { urls: "turn:tu-servidor:3478", username, credential }
-  ],
-};
+const ICE_POR_DEFECTO = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+  {
+    urls: [
+      "turn:openrelay.metered.ca:80",
+      "turn:openrelay.metered.ca:443",
+      "turn:openrelay.metered.ca:443?transport=tcp",
+    ],
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+];
+let cacheIce = { servidores: null, en: 0 };
+async function obtenerIceServers() {
+  if (cacheIce.servidores && Date.now() - cacheIce.en < 10 * 60 * 1000) {
+    return cacheIce.servidores;
+  }
+  try {
+    const datos = await api("/api/ice");
+    if (datos && Array.isArray(datos.iceServers) && datos.iceServers.length) {
+      cacheIce = { servidores: datos.iceServers, en: Date.now() };
+      return cacheIce.servidores;
+    }
+    throw new Error("sin iceServers");
+  } catch {
+    return ICE_POR_DEFECTO;
+  }
+}
 
 const llamada = {
   estado: "libre", // libre | llamando | entrante | en-curso
@@ -2298,12 +2827,15 @@ const llamada = {
   candidatosPendientes: [], // ICE recibidos antes de tener remoteDescription
   silenciado: false,
   temporizador: null,       // timeout si no contestan
+  temporizadorConexion: null, // timeout si acepta pero no conecta
+  temporizadorDesconexion: null, // gracia ante "disconnected" transitorio
+  iceServers: null,
   inicio: null,
   intervaloDuracion: null,
 };
 
 function enviarSenal(para, datos) {
-  enviarWS({ tipo: "senal", para, sala_id: llamada.salaId, datos });
+  return enviarWS({ tipo: "senal", para, sala_id: llamada.salaId, datos });
 }
 
 /*
@@ -2323,18 +2855,27 @@ function puenteServicioLlamada(iniciar) {
 
 async function obtenerMicrofono() {
   // Requiere contexto seguro (https o localhost) y permiso RECORD_AUDIO en Android.
-  return navigator.mediaDevices.getUserMedia({ audio: true });
+  return navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
 }
 
 function crearPeerConnection() {
-  const pc = new RTCPeerConnection(CONFIG_RTC);
+  const pc = new RTCPeerConnection({
+    iceServers: llamada.iceServers || ICE_POR_DEFECTO,
+  });
   for (const pista of llamada.streamLocal.getAudioTracks()) {
     pc.addTrack(pista, llamada.streamLocal);
   }
   pc.ontrack = (ev) => {
     const audio = $("audio-remoto");
-    audio.srcObject = ev.streams[0];
-    audio.play().catch(() => {}); // autoplay: el gesto de aceptar/llamar lo permite
+    audio.srcObject = (ev.streams && ev.streams[0]) ||
+      new MediaStream([ev.track]);
+    audio.play().catch(() => {
+      // Autoplay bloqueado: reintentar al tocar la pantalla de llamada.
+      $("pantalla-llamada").addEventListener("click",
+        () => audio.play().catch(() => {}), { once: true });
+    });
   };
   pc.onicecandidate = (ev) => {
     if (ev.candidate) {
@@ -2342,10 +2883,26 @@ function crearPeerConnection() {
     }
   };
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === "connected") llamadaConectada();
-    if (["failed", "disconnected", "closed"].includes(pc.connectionState) &&
+    if (pc.connectionState === "connected") {
+      clearTimeout(llamada.temporizadorDesconexion);
+      llamadaConectada();
+    }
+    if (pc.connectionState === "disconnected" && llamada.estado === "en-curso") {
+      // "disconnected" suele ser transitorio (cambio de red, túnel):
+      // antes esto colgaba la llamada al instante. Gracia de 10 s.
+      $("llamada-estado").textContent = "Reconectando…";
+      clearTimeout(llamada.temporizadorDesconexion);
+      llamada.temporizadorDesconexion = setTimeout(() => {
+        if (llamada.pc === pc && pc.connectionState !== "connected" &&
+            llamada.estado === "en-curso") {
+          toast("La llamada se cortó.");
+          terminarLlamada(false);
+        }
+      }, 10000);
+    }
+    if (["failed", "closed"].includes(pc.connectionState) &&
         llamada.estado === "en-curso") {
-      toast("La llamada se cortó (" + pc.connectionState + ").");
+      toast("No se pudo conectar la llamada.");
       terminarLlamada(false);
     }
   };
@@ -2365,18 +2922,27 @@ async function aplicarCandidatosPendientes() {
 
 async function iniciarLlamada(usuario, salaId) {
   if (llamada.estado !== "libre") return;
+  if (!estado.enLinea) {
+    toast("Sin conexión: no se puede llamar.");
+    return;
+  }
   try {
     llamada.streamLocal = await obtenerMicrofono();
   } catch {
     toast("No se pudo acceder al micrófono. Revisa el permiso.");
     return;
   }
+  llamada.iceServers = await obtenerIceServers();
   llamada.estado = "llamando";
   llamada.parId = usuario.id;
   llamada.parNombre = usuario.nombre;
   llamada.salaId = salaId != null ? salaId : null;
   mostrarPantallaLlamada("Llamando…");
-  enviarSenal(usuario.id, { clase: "invitacion" });
+  if (!enviarSenal(usuario.id, { clase: "invitacion" })) {
+    toast("Sin conexión: no se pudo llamar.");
+    limpiarLlamada();
+    return;
+  }
   llamada.temporizador = setTimeout(() => {
     toast(llamada.parNombre + " no contestó.");
     terminarLlamada(true);
@@ -2400,7 +2966,8 @@ function llamadaEntrante(de, deNombre, salaId) {
   llamada.salaId = salaId != null ? salaId : null;
   $("entrante-nombre").textContent = llamada.parNombre;
   $("modal-entrante").hidden = false;
-  if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
+  sonarTimbre();
+  notificarSistema(llamada.parNombre, "Llamada entrante…");
 }
 
 async function aceptarLlamada() {
@@ -2413,9 +2980,11 @@ async function aceptarLlamada() {
     limpiarLlamada();
     return;
   }
+  llamada.iceServers = await obtenerIceServers();
   llamada.estado = "en-curso";
   mostrarPantallaLlamada("Conectando…");
   puenteServicioLlamada(true);
+  armarTimeoutConexion();
   enviarSenal(llamada.parId, { clase: "aceptar" });
   // La oferta SDP llega enseguida por señalización (clase "offer").
 }
@@ -2441,6 +3010,7 @@ async function manejarSenal({ de, de_nombre, sala_id, datos }) {
       llamada.estado = "en-curso";
       $("llamada-estado").textContent = "Conectando…";
       puenteServicioLlamada(true);
+      armarTimeoutConexion();
       try {
         const pc = crearPeerConnection();
         const oferta = await pc.createOffer();
@@ -2502,6 +3072,16 @@ async function manejarSenal({ de, de_nombre, sala_id, datos }) {
 
 // ── Pantalla y cierre ──
 
+function armarTimeoutConexion() {
+  clearTimeout(llamada.temporizadorConexion);
+  llamada.temporizadorConexion = setTimeout(() => {
+    if (llamada.estado === "en-curso" && !llamada.inicio) {
+      toast("La llamada no conectó. Revisa la conexión de ambos.");
+      terminarLlamada(true);
+    }
+  }, 30000);
+}
+
 function mostrarPantallaLlamada(textoEstado) {
   $("llamada-nombre").textContent = llamada.parNombre;
   $("llamada-estado").textContent = textoEstado;
@@ -2512,6 +3092,7 @@ function mostrarPantallaLlamada(textoEstado) {
 
 function llamadaConectada() {
   if (llamada.inicio) return;
+  clearTimeout(llamada.temporizadorConexion);
   llamada.inicio = Date.now();
   const pintarDuracion = () => {
     const seg = Math.floor((Date.now() - llamada.inicio) / 1000);
@@ -2538,6 +3119,8 @@ function terminarLlamada(avisar) {
 
 function limpiarLlamada() {
   clearTimeout(llamada.temporizador);
+  clearTimeout(llamada.temporizadorConexion);
+  clearTimeout(llamada.temporizadorDesconexion);
   clearInterval(llamada.intervaloDuracion);
   if (llamada.pc) llamada.pc.close();
   if (llamada.streamLocal) for (const p of llamada.streamLocal.getTracks()) p.stop();
@@ -2548,7 +3131,9 @@ function limpiarLlamada() {
   Object.assign(llamada, {
     estado: "libre", parId: null, parNombre: "", salaId: null, pc: null,
     streamLocal: null, candidatosPendientes: [], silenciado: false,
-    temporizador: null, inicio: null, intervaloDuracion: null,
+    temporizador: null, temporizadorConexion: null,
+    temporizadorDesconexion: null, iceServers: null,
+    inicio: null, intervaloDuracion: null,
   });
   pintarPresencia();
   pintarAmigos();
@@ -2639,11 +3224,24 @@ function iniciar() {
   $("btn-colgar").addEventListener("click", () => terminarLlamada(true));
   $("btn-mute").addEventListener("click", alternarMute);
 
+  window.addEventListener("online", () => {
+    pintarConexion();
+    if (estado.token) { conectarWS(); procesarColaEnvio(); }
+  });
+  window.addEventListener("offline", () => pintarConexion());
+
   if (estado.token && estado.usuario) {
-    entrarApp(); // sesión guardada; /api/yo valida estado y token
+    entrarApp(); // sesión guardada: entra directo, también sin internet
   } else {
     mostrarVista("auth");
   }
+  // Splash breve: se desvanece en cuanto la primera vista está lista.
+  setTimeout(() => {
+    const splash = $("splash");
+    if (!splash) return;
+    splash.classList.add("oculto");
+    setTimeout(() => splash.remove(), 500);
+  }, 650);
 }
 
 document.addEventListener("DOMContentLoaded", iniciar);
