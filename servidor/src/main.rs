@@ -196,8 +196,49 @@ impl AppState {
             if mensaje.sala_id.is_none() && copia.destinatario_id != mensaje.autor_id {
                 mensaje.dm_con = Some(mensaje.autor_id);
             }
+            if copia.destinatario_id != mensaje.autor_id {
+                // El estado solo lo ve el autor.
+                mensaje.estado = None;
+                mensaje.entregados = 0;
+                mensaje.leidos = 0;
+                mensaje.destinatarios = 0;
+            }
             let payload = json!({ "tipo": "mensaje", "mensaje": mensaje }).to_string();
-            self.enviar_a_usuario(copia.destinatario_id, &payload);
+            let recibido = self.enviar_a_usuario(copia.destinatario_id, &payload);
+            if recibido && copia.destinatario_id != mensaje_autor.autor_id {
+                // Entregado por WS: se registra y se avisa al autor.
+                let estado = {
+                    let db = self.db();
+                    db::marcar_entregado(&db, mensaje_autor.id, copia.destinatario_id)
+                        .ok()
+                        .flatten()
+                };
+                if let Some(estado) = estado {
+                    self.notificar_estado(&estado);
+                }
+            }
+        }
+    }
+
+    /// Avisa al autor el nuevo estado de su mensaje:
+    /// `{tipo:"estado_mensaje", mensaje_id, estado, entregados, leidos,
+    /// destinatarios}`. Solo el autor lo recibe.
+    fn notificar_estado(&self, estado: &db::EstadoMensaje) {
+        let payload = json!({
+            "tipo": "estado_mensaje",
+            "mensaje_id": estado.mensaje_id,
+            "estado": estado.estado,
+            "entregados": estado.entregados,
+            "leidos": estado.leidos,
+            "destinatarios": estado.destinatarios,
+        })
+        .to_string();
+        self.enviar_a_usuario(estado.autor_id, &payload);
+    }
+
+    fn notificar_estados(&self, estados: &[db::EstadoMensaje]) {
+        for estado in estados {
+            self.notificar_estado(estado);
         }
     }
 
@@ -816,7 +857,7 @@ async fn version_app() -> Json<Value> {
     let version = std::env::var("VERSION_APP")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "0.3.0".to_string());
+        .unwrap_or_else(|| "0.4.0".to_string());
     let url_descarga = std::env::var("URL_APK").unwrap_or_default();
     let notas = std::env::var("NOTAS_VERSION").unwrap_or_default();
     Json(json!({
@@ -1608,9 +1649,18 @@ async fn historial_mensajes_sala(
     Path(sala_id): Path<i64>,
 ) -> ApiResult<Json<Vec<MensajeCifrado>>> {
     limpiar_expirados(&state).await;
-    let db = state.db();
-    exigir_miembro(&db, sala_id, usuario.id)?;
-    Ok(Json(db::mensajes_de_sala_para(&db, sala_id, usuario.id)?))
+    let (mensajes, estados) = {
+        let db = state.db();
+        exigir_miembro(&db, sala_id, usuario.id)?;
+        let mensajes = db::mensajes_de_sala_para(&db, sala_id, usuario.id)?;
+        // Descargar el historial cuenta como entregado.
+        let ids: Vec<i64> = mensajes.iter().map(|m| m.id).collect();
+        let estados = db::marcar_entregados_lista(&db, usuario.id, &ids)
+            .unwrap_or_default();
+        (mensajes, estados)
+    };
+    state.notificar_estados(&estados);
+    Ok(Json(mensajes))
 }
 
 /// Historial DM con un amigo: solo mis copias, sin expirados. Exige
@@ -1621,10 +1671,50 @@ async fn historial_mensajes_dm(
     Path(otro_id): Path<i64>,
 ) -> ApiResult<Json<Vec<MensajeCifrado>>> {
     limpiar_expirados(&state).await;
-    let db = state.db();
-    obtener_otro_usuario(&db, otro_id, false)?;
-    exigir_amistad(&db, usuario.id, otro_id)?;
-    Ok(Json(db::mensajes_dm_para(&db, usuario.id, otro_id)?))
+    let (mensajes, estados) = {
+        let db = state.db();
+        obtener_otro_usuario(&db, otro_id, false)?;
+        exigir_amistad(&db, usuario.id, otro_id)?;
+        let mensajes = db::mensajes_dm_para(&db, usuario.id, otro_id)?;
+        let ids: Vec<i64> = mensajes.iter().map(|m| m.id).collect();
+        let estados = db::marcar_entregados_lista(&db, usuario.id, &ids)
+            .unwrap_or_default();
+        (mensajes, estados)
+    };
+    state.notificar_estados(&estados);
+    Ok(Json(mensajes))
+}
+
+/// Marca leídos los mensajes ajenos de una sala al abrirla y avisa a
+/// cada autor por WS. Solo miembros; cada quien marca solo su copia.
+async fn marcar_leidos_sala(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(sala_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let estados = {
+        let db = state.db();
+        exigir_miembro(&db, sala_id, usuario.id)?;
+        db::marcar_leidos_conversacion(&db, usuario.id, Some(sala_id), None)?
+    };
+    state.notificar_estados(&estados);
+    Ok(Json(json!({ "ok": true, "actualizados": estados.len() })))
+}
+
+/// Igual para un DM (consigo mismo no hay nada que marcar: leído ya).
+async fn marcar_leidos_dm(
+    State(state): State<AppState>,
+    AuthUser(usuario): AuthUser,
+    Path(otro_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let estados = {
+        let db = state.db();
+        obtener_otro_usuario(&db, otro_id, false)?;
+        exigir_amistad(&db, usuario.id, otro_id)?;
+        db::marcar_leidos_conversacion(&db, usuario.id, None, Some(otro_id))?
+    };
+    state.notificar_estados(&estados);
+    Ok(Json(json!({ "ok": true, "actualizados": estados.len() })))
 }
 
 // ---------------------------------------------------------------------------
@@ -2655,6 +2745,8 @@ async fn main() {
                 .post(crear_evento_dm)
                 .layer(DefaultBodyLimit::max(LIMITE_CUERPO_COPIAS)),
         )
+        .route("/api/salas/{id}/leidos", post(marcar_leidos_sala))
+        .route("/api/dm/{id}/leidos", post(marcar_leidos_dm))
         .route("/api/archivos/{id}", get(descargar_archivo))
         .route("/api/eventos/{id}", delete(borrar_evento))
         .route("/ws", get(ws_handler))

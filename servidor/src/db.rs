@@ -186,6 +186,29 @@ pub struct MensajeCifrado {
     /// borra; `null` si no expira. Viaja también por WS para que el
     /// cliente lo oculte a tiempo sin esperar al aviso de borrado.
     pub expira_en: Option<String>,
+    /// Estado de entrega/lectura agregado, SOLO en la vista del autor
+    /// ("enviado" | "entregado" | "leido"); `null` para los demás, para
+    /// no filtrar quién leyó qué a quien no envió el mensaje. En grupo
+    /// es "entregado"/"leido" cuando TODOS los demás lo recibieron/
+    /// leyeron; los conteos permiten mostrar el avance (2/3).
+    pub estado: Option<String>,
+    /// Otros destinatarios (sin contar al autor) que ya lo recibieron.
+    pub entregados: i64,
+    /// Otros destinatarios que ya lo leyeron.
+    pub leidos: i64,
+    /// Total de otros destinatarios (0 en el chat consigo mismo).
+    pub destinatarios: i64,
+}
+
+/// Estado agregado de un mensaje para avisar a su autor por WS.
+#[derive(Serialize, Clone)]
+pub struct EstadoMensaje {
+    pub mensaje_id: i64,
+    pub autor_id: i64,
+    pub estado: String,
+    pub entregados: i64,
+    pub leidos: i64,
+    pub destinatarios: i64,
 }
 
 /// Un mensaje expirado recién borrado por la limpieza (uso interno:
@@ -478,6 +501,8 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
             destinatario_id INTEGER NOT NULL REFERENCES usuarios(id),
             iv              TEXT NOT NULL,
             ciphertext      TEXT NOT NULL,
+            entregado_en    TEXT,
+            leido_en        TEXT,
             PRIMARY KEY (mensaje_id, destinatario_id)
         );
 
@@ -530,7 +555,22 @@ pub fn crear_esquema(db: &Connection) -> DbResult<()> {
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_mensajes_expira_en
              ON mensajes(expira_en)",
-    )
+    )?;
+
+    // --- Estados del mensaje: migración aditiva en copias_mensaje.
+    // BD existente: las copias viejas quedan NULL (sin entregar/leer
+    // registrados); se marcan al servir historial o abrir la
+    // conversación, sin perder nada.
+    let columnas_copias = columnas_tabla(db, "copias_mensaje")?;
+    if !columnas_copias.iter().any(|c| c == "entregado_en") {
+        db.execute_batch(
+            "ALTER TABLE copias_mensaje ADD COLUMN entregado_en TEXT")?;
+    }
+    if !columnas_copias.iter().any(|c| c == "leido_en") {
+        db.execute_batch(
+            "ALTER TABLE copias_mensaje ADD COLUMN leido_en TEXT")?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1176,6 +1216,15 @@ fn mensaje_desde_fila(
             autor_id
         }
     });
+    let destinatarios: i64 = row.get(11)?;
+    let entregados: i64 = row.get(12)?;
+    let leidos: i64 = row.get(13)?;
+    // Solo el autor ve el estado de su mensaje.
+    let estado = if autor_id == solicitante_id {
+        Some(estado_agregado(destinatarios, entregados, leidos).to_string())
+    } else {
+        None
+    };
     Ok(MensajeCifrado {
         id: row.get(0)?,
         sala_id,
@@ -1188,12 +1237,36 @@ fn mensaje_desde_fila(
         ciphertext: row.get(8)?,
         creado_en: row.get(9)?,
         expira_en: row.get(10)?,
+        estado,
+        entregados: if autor_id == solicitante_id { entregados } else { 0 },
+        leidos: if autor_id == solicitante_id { leidos } else { 0 },
+        destinatarios: if autor_id == solicitante_id { destinatarios } else { 0 },
     })
+}
+
+/// Estado agregado: sin otros destinatarios (chat consigo mismo) es
+/// "leido" de inmediato; en grupo exige a todos.
+fn estado_agregado(destinatarios: i64, entregados: i64, leidos: i64) -> &'static str {
+    if destinatarios == 0 || leidos >= destinatarios {
+        "leido"
+    } else if entregados >= destinatarios {
+        "entregado"
+    } else {
+        "enviado"
+    }
 }
 
 const SELECT_MENSAJE_CIFRADO: &str =
     "SELECT m.id, m.sala_id, m.dm_para, m.autor_id, u.nombre, m.tipo,
-            m.archivo_id, c.iv, c.ciphertext, m.creado_en, m.expira_en
+            m.archivo_id, c.iv, c.ciphertext, m.creado_en, m.expira_en,
+            (SELECT COUNT(*) FROM copias_mensaje x
+              WHERE x.mensaje_id = m.id AND x.destinatario_id != m.autor_id),
+            (SELECT COUNT(*) FROM copias_mensaje x
+              WHERE x.mensaje_id = m.id AND x.destinatario_id != m.autor_id
+                AND x.entregado_en IS NOT NULL),
+            (SELECT COUNT(*) FROM copias_mensaje x
+              WHERE x.mensaje_id = m.id AND x.destinatario_id != m.autor_id
+                AND x.leido_en IS NOT NULL)
        FROM mensajes m
        JOIN usuarios u ON u.id = m.autor_id
        JOIN copias_mensaje c ON c.mensaje_id = m.id";
@@ -1229,11 +1302,23 @@ pub fn insertar_mensaje_cifrado(
         ],
     )?;
     let mensaje_id = tx.last_insert_rowid();
+    let ahora = ahora_iso();
     for copia in copias {
+        // La copia del autor nace entregada y leída (es suya).
+        let propia = copia.destinatario_id == autor_id;
         tx.execute(
-            "INSERT INTO copias_mensaje (mensaje_id, destinatario_id, iv, ciphertext)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![mensaje_id, copia.destinatario_id, copia.iv, copia.ciphertext],
+            "INSERT INTO copias_mensaje
+                 (mensaje_id, destinatario_id, iv, ciphertext,
+                  entregado_en, leido_en)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                mensaje_id,
+                copia.destinatario_id,
+                copia.iv,
+                copia.ciphertext,
+                if propia { Some(&ahora) } else { None },
+                if propia { Some(&ahora) } else { None },
+            ],
         )?;
     }
     // Recién insertado con copia para el autor: la fila existe seguro.
@@ -1300,6 +1385,121 @@ pub fn mensajes_dm_para(
         mensaje_desde_fila(row, usuario_id)
     })?;
     filas.collect()
+}
+
+/// Agregado de estado de un mensaje, o `None` si no existe.
+fn estado_de_mensaje(db: &Connection, mensaje_id: i64) -> DbResult<Option<EstadoMensaje>> {
+    db.query_row(
+        "SELECT m.autor_id,
+                (SELECT COUNT(*) FROM copias_mensaje x
+                  WHERE x.mensaje_id = m.id AND x.destinatario_id != m.autor_id),
+                (SELECT COUNT(*) FROM copias_mensaje x
+                  WHERE x.mensaje_id = m.id AND x.destinatario_id != m.autor_id
+                    AND x.entregado_en IS NOT NULL),
+                (SELECT COUNT(*) FROM copias_mensaje x
+                  WHERE x.mensaje_id = m.id AND x.destinatario_id != m.autor_id
+                    AND x.leido_en IS NOT NULL)
+           FROM mensajes m WHERE m.id = ?1",
+        params![mensaje_id],
+        |row| {
+            let destinatarios: i64 = row.get(1)?;
+            let entregados: i64 = row.get(2)?;
+            let leidos: i64 = row.get(3)?;
+            Ok(EstadoMensaje {
+                mensaje_id,
+                autor_id: row.get(0)?,
+                estado: estado_agregado(destinatarios, entregados, leidos).to_string(),
+                entregados,
+                leidos,
+                destinatarios,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Marca entregada la copia de `usuario_id` (recibió el mensaje por WS
+/// o descargó el historial). Devuelve el agregado para avisar al autor,
+/// o `None` si ya estaba marcada o no tiene copia ajena.
+pub fn marcar_entregado(
+    db: &Connection,
+    mensaje_id: i64,
+    usuario_id: i64,
+) -> DbResult<Option<EstadoMensaje>> {
+    let cambiadas = db.execute(
+        "UPDATE copias_mensaje SET entregado_en = ?3
+          WHERE mensaje_id = ?1 AND destinatario_id = ?2
+            AND entregado_en IS NULL
+            AND EXISTS (SELECT 1 FROM mensajes m
+                         WHERE m.id = ?1 AND m.autor_id != ?2)",
+        params![mensaje_id, usuario_id, ahora_iso()],
+    )?;
+    if cambiadas == 0 {
+        return Ok(None);
+    }
+    estado_de_mensaje(db, mensaje_id)
+}
+
+/// Marca entregadas las copias de `usuario_id` de una lista de
+/// mensajes (historial servido). Devuelve agregados a avisar.
+pub fn marcar_entregados_lista(
+    db: &Connection,
+    usuario_id: i64,
+    mensaje_ids: &[i64],
+) -> DbResult<Vec<EstadoMensaje>> {
+    let mut estados = Vec::new();
+    for id in mensaje_ids {
+        if let Some(estado) = marcar_entregado(db, *id, usuario_id)? {
+            estados.push(estado);
+        }
+    }
+    Ok(estados)
+}
+
+/// Marca leídos (y entregados) todos los mensajes ajenos no leídos de
+/// una conversación para `usuario_id`, al abrirla. `sala_id` para grupo
+/// o `dm_con` para DM. Devuelve agregados para avisar a cada autor.
+/// Los expirados no se marcan: ya no existen para el lector.
+pub fn marcar_leidos_conversacion(
+    db: &Connection,
+    usuario_id: i64,
+    sala_id: Option<i64>,
+    dm_con: Option<i64>,
+) -> DbResult<Vec<EstadoMensaje>> {
+    let mut stmt = db.prepare(
+        "SELECT m.id FROM mensajes m
+           JOIN copias_mensaje c ON c.mensaje_id = m.id
+          WHERE c.destinatario_id = ?1 AND m.autor_id != ?1
+            AND c.leido_en IS NULL
+            AND (m.expira_en IS NULL OR m.expira_en > ?4)
+            AND ((?2 IS NOT NULL AND m.sala_id = ?2)
+              OR (?3 IS NOT NULL AND m.sala_id IS NULL
+                  AND ((m.autor_id = ?1 AND m.dm_para = ?3)
+                    OR (m.autor_id = ?3 AND m.dm_para = ?1))))",
+    )?;
+    let ids: Vec<i64> = stmt
+        .query_map(
+            params![usuario_id, sala_id, dm_con, ahora_iso_utc()],
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    let ahora = ahora_iso();
+    let mut estados = Vec::new();
+    for id in ids {
+        db.execute(
+            "UPDATE copias_mensaje
+                SET leido_en = ?3,
+                    entregado_en = COALESCE(entregado_en, ?3)
+              WHERE mensaje_id = ?1 AND destinatario_id = ?2
+                AND leido_en IS NULL",
+            params![id, usuario_id, ahora],
+        )?;
+        if let Some(estado) = estado_de_mensaje(db, id)? {
+            estados.push(estado);
+        }
+    }
+    Ok(estados)
 }
 
 // ---------------------------------------------------------------------------
