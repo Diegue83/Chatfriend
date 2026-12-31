@@ -217,6 +217,17 @@ jobs:
               -storepass "$STORE_PASS" -keypass "$KEY_PASS" \
               -dname "CN=Chatfriend, OU=Amigos, O=Chatfriend, L=Dolores Hidalgo, ST=Guanajuato, C=MX"
           fi
+          # Convertir a JKS clásico: Gradle/AGP lee mal algunos PKCS12
+          # generados fuera de Java (KeytoolException: Failed to read key).
+          CONVERTIDO="$RUNNER_TEMP/chatfriend-release-convertido.jks"
+          keytool -importkeystore -noprompt \
+            -srckeystore "$KEYSTORE" -srcstoretype PKCS12 \
+            -srcstorepass "$STORE_PASS" -srcalias "$ALIAS" \
+            -destkeystore "$CONVERTIDO" -deststoretype JKS \
+            -deststorepass "$STORE_PASS" -destkeypass "$KEY_PASS"
+          KEYSTORE="$CONVERTIDO"
+          keytool -list -keystore "$KEYSTORE" -storepass "$STORE_PASS" -alias "$ALIAS" > /dev/null
+          echo "Llave convertida a JKS y alias verificado."
           # keystore.properties lo lee el build.gradle.kts parcheado abajo.
           # storeFile va con ruta absoluta para no depender de relativos.
           cat > app/src-tauri/gen/android/keystore.properties <<EOF
@@ -224,7 +235,7 @@ jobs:
           keyPassword=$KEY_PASS
           keyAlias=$ALIAS
           storeFile=$KEYSTORE
-          storeType=PKCS12
+          storeType=JKS
           EOF
           echo "Keystore listo en $KEYSTORE (alias: $ALIAS)"
 
