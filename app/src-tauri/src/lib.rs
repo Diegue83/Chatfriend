@@ -3,6 +3,8 @@
 //! Toda la lógica (REST + WebSocket + WebRTC) vive en el frontend
 //! (`app/src/main.js`), que habla directo con el servidor. Aquí solo van:
 //!  - el plugin opener (abrir/descargar adjuntos en el navegador del sistema),
+//!  - el plugin notification (avisos del sistema con la app viva;
+//!    sin FCM no hay avisos con la app cerrada),
 //!  - los comandos puente para el foreground service de llamada en Android.
 //!
 //! Audio en segundo plano (Android) — estado honesto:
@@ -39,6 +41,7 @@ fn stop_call_service() {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             start_call_service,
             stop_call_service
