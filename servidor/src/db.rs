@@ -664,14 +664,13 @@ fn ejecutar_en(motor: &mut Motor, sql: &str, parametros: &[Valor]) -> DbResult<u
 }
 
 fn insertar_en(motor: &mut Motor, sql: &str, parametros: &[Valor]) -> DbResult<i64> {
-    if matches!(motor, Motor::Sqlite(_)) {
-        ejecutar_en(motor, sql, parametros)?;
-        return match motor {
-            Motor::Sqlite(conexion) => Ok(conexion.last_insert_rowid()),
-            Motor::Postgres(_) => unreachable!("el motor no cambia al insertar"),
-        };
-    }
     match motor {
+        Motor::Sqlite(conexion) => {
+            let valores: Vec<rusqlite::types::Value> =
+                parametros.iter().map(valor_a_sqlite).collect();
+            conexion.execute(sql, rusqlite::params_from_iter(valores))?;
+            Ok(conexion.last_insert_rowid())
+        }
         Motor::Postgres(cliente) => {
             let cajas = parametros_postgres(parametros);
             let referencias: Vec<&(dyn postgres::types::ToSql + Sync)> =
