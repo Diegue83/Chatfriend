@@ -319,3 +319,23 @@ generado y declara el servicio y permisos en el
   audio según el teléfono.
 - Sin push, sin indicador de "escribiendo", sin reacciones ni hilos:
   es deliberadamente sencillo.
+
+## Publicar una actualización
+
+La app se actualiza sola en el sentido de avisar: al entrar (y con el
+botón "Buscar actualización" en Perfil) consulta `GET /api/version` en
+el servidor; si anuncia una versión mayor, ofrece descargar el APK en
+el navegador y Android lo instala encima, porque va firmado con la
+misma llave fija. Para publicar una versión nueva:
+
+1. Sube la versión en `app/src-tauri/tauri.conf.json` **y** en la
+   constante `VERSION_APP` de `app/src/main.js` (deben coincidir).
+2. Compila el APK release en GitHub Actions y descárgalo.
+3. Sube el APK a un lugar descargable con enlace directo: un GitHub
+   Release público, o cualquier hosting de archivos. El repo es
+   privado, así que el enlace debe ser accesible sin iniciar sesión.
+4. En Render, actualiza las variables `VERSION_APP` (ej. `0.3.0`),
+   `URL_APK` (enlace directo al APK) y `NOTAS_VERSION` (qué cambió,
+   en una línea). Al guardar, Render redespliega el servidor.
+5. Tus amigos verán el aviso al abrir la app. Sin `URL_APK` o con la
+   misma versión, la app no ofrece nada.

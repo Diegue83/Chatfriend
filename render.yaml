@@ -33,6 +33,17 @@ services:
       # usuario registrado ya queda admin automáticamente).
       - key: ADMIN_USUARIO
         sync: false
+      # Actualización automática de la app (GET /api/version). Al
+      # publicar una versión nueva: sube el APK a un lugar descargable
+      # (GitHub Release o el propio servidor) y actualiza estas tres
+      # variables en Render. sync: false = se piden al crear el
+      # Blueprint y no quedan guardadas en el repo.
+      - key: VERSION_APP
+        sync: false
+      - key: URL_APK
+        sync: false
+      - key: NOTAS_VERSION
+        sync: false
     # Para persistencia real (planes de pago), descomenta el disco y
     # apunta DATABASE_PATH y UPLOADS_DIR dentro de /var/data:
     # disk:
