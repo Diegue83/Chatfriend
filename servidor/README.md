@@ -450,3 +450,24 @@ prototipo y la adapta:
 - Una sola conexión SQLite tras un `Mutex`: suficiente para el prototipo
   y sin bloqueos durante `.await`. Las comprobaciones de invitación/
   fan-out y la inserción van bajo el mismo bloqueo o en transacción.
+
+## Actualización automática: GET /api/version
+
+Endpoint público que anuncia la versión más reciente de la app:
+
+```json
+{ "version": "0.3.0", "url_descarga": "https://…/chatfriends.apk", "notas": "Qué cambió" }
+```
+
+Se controla con variables de entorno, sin tocar código ni la BD:
+
+- `VERSION_APP`: versión publicada (defecto `0.2.0`).
+- `URL_APK`: enlace directo y público al APK (defecto vacío: el
+  cliente no ofrece actualización).
+- `NOTAS_VERSION`: texto corto de novedades (defecto vacío).
+
+Flujo para publicar: compila el APK release firmado con la llave
+fija, súbelo a un lugar descargable sin sesión (GitHub Release
+público u otro hosting; el repo es privado), y actualiza las tres
+variables en Render. El cliente compara con su versión y ofrece la
+descarga; Android instala encima al ser la misma firma.
