@@ -465,12 +465,12 @@ prototipo y la adapta:
 Endpoint público que anuncia la versión más reciente de la app:
 
 ```json
-{ "version": "0.3.0", "url_descarga": "https://…/chatfriends.apk", "notas": "Qué cambió" }
+{ "version": "0.4.0", "url_descarga": "https://…/chatfriends.apk", "notas": "Qué cambió" }
 ```
 
 Se controla con variables de entorno, sin tocar código ni la BD:
 
-- `VERSION_APP`: versión publicada (defecto `0.3.0`).
+- `VERSION_APP`: versión publicada (defecto `0.4.0`).
 - `URL_APK`: enlace directo y público al APK (defecto vacío: el
   cliente no ofrece actualización).
 - `NOTAS_VERSION`: texto corto de novedades (defecto vacío).
@@ -489,3 +489,18 @@ público de OpenRelay (`openrelay.metered.ca`, credenciales públicas)
 para atravesar NAT simétrico/CGNAT. OpenRelay es solo para pruebas
 (compartido, sin garantías); para uso serio monta coturn propio y
 pon su lista en `ICE_SERVERS_JSON`.
+
+## Estados del mensaje y stickers (v0.4.0)
+
+- `copias_mensaje.entregado_en` / `leido_en` (migración aditiva).
+  Entregado: el destinatario lo recibió por WS o descargó el historial.
+  Leído: `POST /api/salas/{id}/leidos` o `POST /api/dm/{id}/leidos` al
+  abrir la conversación. El autor recibe por WS
+  `{tipo:"estado_mensaje", mensaje_id, estado, entregados, leidos,
+  destinatarios}` y su vista del mensaje trae `estado`
+  (`enviado|entregado|leido`) + conteos; para los demás `estado` es
+  `null`. En grupo, entregado/leído exige a todos los demás. Chat
+  consigo mismo: leído inmediato.
+- Stickers: sin cambios de servidor. El emoji viaja cifrado en el
+  plaintext (`{tipo:"sticker", emoji}`) y el de foto como blob opaco
+  cifrado igual que cualquier archivo (`esSticker` en el plaintext).
