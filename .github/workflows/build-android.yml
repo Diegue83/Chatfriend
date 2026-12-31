@@ -224,6 +224,7 @@ jobs:
           keyPassword=$KEY_PASS
           keyAlias=$ALIAS
           storeFile=$KEYSTORE
+          storeType=PKCS12
           EOF
           echo "Keystore listo en $KEYSTORE (alias: $ALIAS)"
 
@@ -275,6 +276,7 @@ jobs:
               '            keyPassword = keystoreProperties.getProperty("keyPassword")\n'
               '            storeFile = keystoreProperties.getProperty("storeFile")?.let { file(it) }\n'
               '            storePassword = keystoreProperties.getProperty("storePassword")\n'
+              '            storeType = keystoreProperties.getProperty("storeType") ?: "JKS"\n'
               "        }\n"
               "    }\n"
               "\n"
