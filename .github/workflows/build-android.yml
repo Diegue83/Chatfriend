@@ -9,6 +9,9 @@ on:
       - "servidor/**"
       - ".github/workflows/build-android.yml"
 
+permissions:
+  contents: write
+
 jobs:
   servidor:
     name: Servidor (Linux x86_64)
@@ -334,3 +337,19 @@ jobs:
           name: chatfriend-apk-release
           path: app/src-tauri/gen/android/app/build/outputs/apk/**/release/*.apk
           if-no-files-found: error
+
+      # Publica (o actualiza) el release de GitHub con el APK adjunto.
+      # La versión sale de tauri.conf.json: al subirla ahí, la siguiente
+      # compilación crea el release nuevo sola.
+      - name: Publicar release con el APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(python3 -c "import json;print(json.load(open('app/src-tauri/tauri.conf.json'))['version'])")
+          APK=$(find app/src-tauri/gen/android/app/build/outputs/apk -path "*release*" -name "*.apk" | head -1)
+          cp "$APK" "Chatfriends-v$VERSION.apk"
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" "Chatfriends-v$VERSION.apk" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "v$VERSION" "Chatfriends-v$VERSION.apk" --repo "$GITHUB_REPOSITORY" --title "Chatfriends v$VERSION" --notes "APK release firmado con la llave fija. Se instala encima de versiones anteriores sin desinstalar."
+          fi
