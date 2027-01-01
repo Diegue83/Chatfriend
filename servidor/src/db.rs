@@ -373,7 +373,58 @@ impl Fila {
 
 enum Motor {
     Sqlite(rusqlite::Connection),
-    Postgres(Box<postgres::Client>),
+    Postgres(Box<ClientePostgres>),
+}
+
+struct ClientePostgres(Option<postgres::Client>);
+
+impl std::ops::Deref for ClientePostgres {
+    type Target = postgres::Client;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("cliente Postgres ya cerrado")
+    }
+}
+
+impl std::ops::DerefMut for ClientePostgres {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("cliente Postgres ya cerrado")
+    }
+}
+
+impl Drop for ClientePostgres {
+    fn drop(&mut self) {
+        if let Some(cliente) = self.0.take() {
+            soltar_fuera_de_runtime(cliente, "postgres-close");
+        }
+    }
+}
+
+fn soltar_fuera_de_runtime<T: Send + 'static>(valor: T, nombre_hilo: &str) {
+    let compartido = std::sync::Arc::new(std::sync::Mutex::new(Some(valor)));
+    let para_hilo = std::sync::Arc::clone(&compartido);
+    let hilo = std::thread::Builder::new()
+        .name(nombre_hilo.to_owned())
+        .spawn(move || {
+            let valor = para_hilo
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            drop(valor);
+        });
+
+    match hilo {
+        Ok(hilo) => {
+            drop(compartido);
+            if hilo.join().is_err() {
+                eprintln!("{nombre_hilo}: el hilo terminó con pánico");
+            }
+        }
+        Err(error) => {
+            eprintln!("{nombre_hilo}: no se pudo iniciar hilo: {error}");
+            std::mem::forget(compartido);
+        }
+    }
 }
 
 struct Interior {
@@ -407,7 +458,7 @@ impl Conexion {
             let cliente = conectar_postgres_con_reintentos(&url)?;
             return Ok(Conexion {
                 interior: RefCell::new(Interior {
-                    motor: Motor::Postgres(Box::new(cliente)),
+                    motor: Motor::Postgres(Box::new(ClientePostgres(Some(cliente)))),
                     url_postgres: Some(url),
                     en_transaccion: false,
                 }),
@@ -461,7 +512,7 @@ impl Conexion {
                 match conectar_postgres(&url) {
                     Ok(cliente) => {
                         eprintln!("postgres: conexión cerrada, reconectado; reintentando");
-                        interior.motor = Motor::Postgres(Box::new(cliente));
+                        interior.motor = Motor::Postgres(Box::new(ClientePostgres(Some(cliente))));
                         operacion(&mut interior.motor)
                     }
                     Err(_) => Err(error),
@@ -869,7 +920,22 @@ fn conectar_postgres_con_reintentos(url: &str) -> Result<postgres::Client, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::conectar_postgres;
+    use super::{conectar_postgres, soltar_fuera_de_runtime};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    struct DetectaRuntime(Arc<AtomicBool>);
+
+    impl Drop for DetectaRuntime {
+        fn drop(&mut self) {
+            self.0.store(
+                tokio::runtime::Handle::try_current().is_ok(),
+                Ordering::SeqCst,
+            );
+        }
+    }
 
     #[tokio::test]
     async fn conectar_postgres_desde_runtime_tokio_no_panic() {
@@ -880,6 +946,17 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.starts_with("no se pudo conectar a Postgres:"));
+    }
+
+    #[tokio::test]
+    async fn cliente_postgres_se_suelta_fuera_del_runtime_tokio() {
+        let dentro_de_runtime = Arc::new(AtomicBool::new(true));
+        soltar_fuera_de_runtime(
+            DetectaRuntime(Arc::clone(&dentro_de_runtime)),
+            "test-postgres-close",
+        );
+
+        assert!(!dentro_de_runtime.load(Ordering::SeqCst));
     }
 }
 
