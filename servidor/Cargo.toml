@@ -10,7 +10,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # Postgres síncrono (Neon) con TLS del sistema vía OpenSSL
 # (postgres-native-tls): compila en Debian slim con libssl-dev y
 # corre con libssl3; ver servidor/Dockerfile.
-tokio-postgres = "0.7"
+postgres = "0.19"
 postgres-native-tls = "0.5"
 native-tls = "0.2"
 serde = { version = "1", features = ["derive"] }
