@@ -435,6 +435,37 @@ struct Interior {
     en_transaccion: bool,
 }
 
+fn ejecutar_en_hilo_postgres<T, F>(motor: &mut Motor, operacion: &mut F) -> DbResult<T>
+where
+    T: Send,
+    F: FnMut(&mut Motor) -> DbResult<T> + Send,
+{
+    std::thread::scope(|scope| {
+        let hilo = std::thread::Builder::new()
+            .name("postgres-query".to_owned())
+            .spawn_scoped(scope, || operacion(motor))
+            .map_err(|error| {
+                DbError::Otro(format!(
+                    "no se pudo iniciar hilo de consulta Postgres: {error}"
+                ))
+            })?;
+        hilo.join().map_err(|_| {
+            DbError::Otro("el hilo de consulta Postgres terminó con pánico".to_owned())
+        })?
+    })
+}
+
+fn ejecutar_operacion<T, F>(motor: &mut Motor, operacion: &mut F) -> DbResult<T>
+where
+    T: Send,
+    F: FnMut(&mut Motor) -> DbResult<T> + Send,
+{
+    match motor {
+        Motor::Postgres(_) => ejecutar_en_hilo_postgres(motor, operacion),
+        Motor::Sqlite(_) => operacion(motor),
+    }
+}
+
 /// La conexión única del servidor (tras el `Mutex` de `AppState`).
 /// Interior mutable con `RefCell`: los métodos toman `&self` como los
 /// de rusqlite, y el `Mutex` exterior garantiza que nunca hay dos
@@ -491,12 +522,12 @@ impl Conexion {
     /// abre el reintento de su primera operación... salvo que esa
     /// primera operación sea el BEGIN, que también pasa por aquí
     /// con `en_transaccion` aún en false y sí reconecta.
-    fn con_reintento<T>(
+    fn con_reintento<T: Send>(
         &self,
-        mut operacion: impl FnMut(&mut Motor) -> DbResult<T>,
+        mut operacion: impl FnMut(&mut Motor) -> DbResult<T> + Send,
     ) -> DbResult<T> {
         let mut interior = self.interior.borrow_mut();
-        match operacion(&mut interior.motor) {
+        match ejecutar_operacion(&mut interior.motor, &mut operacion) {
             Ok(valor) => Ok(valor),
             Err(error) => {
                 let reconectar = matches!(interior.motor, Motor::Postgres(_))
@@ -513,7 +544,7 @@ impl Conexion {
                     Ok(cliente) => {
                         eprintln!("postgres: conexión cerrada, reconectado; reintentando");
                         interior.motor = Motor::Postgres(Box::new(ClientePostgres(Some(cliente))));
-                        operacion(&mut interior.motor)
+                        ejecutar_operacion(&mut interior.motor, &mut operacion)
                     }
                     Err(_) => Err(error),
                 }
@@ -920,7 +951,9 @@ fn conectar_postgres_con_reintentos(url: &str) -> Result<postgres::Client, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{conectar_postgres, soltar_fuera_de_runtime};
+    use super::{
+        conectar_postgres, ejecutar_en_hilo_postgres, soltar_fuera_de_runtime, Motor,
+    };
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -956,6 +989,23 @@ mod tests {
             "test-postgres-close",
         );
 
+        assert!(!dentro_de_runtime.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn operaciones_postgres_se_ejecutan_fuera_del_runtime_tokio() {
+        let mut motor = Motor::Sqlite(rusqlite::Connection::open_in_memory().unwrap());
+        let dentro_de_runtime = Arc::new(AtomicBool::new(true));
+        let estado = Arc::clone(&dentro_de_runtime);
+        let mut operacion = move |_: &mut Motor| {
+            estado.store(
+                tokio::runtime::Handle::try_current().is_ok(),
+                Ordering::SeqCst,
+            );
+            Ok(())
+        };
+
+        assert!(ejecutar_en_hilo_postgres(&mut motor, &mut operacion).is_ok());
         assert!(!dentro_de_runtime.load(Ordering::SeqCst));
     }
 }
