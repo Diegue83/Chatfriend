@@ -818,6 +818,16 @@ fn limpiar_url_postgres(url: &str) -> String {
 }
 
 fn conectar_postgres(url: &str) -> Result<postgres::Client, String> {
+    let url = url.to_owned();
+    std::thread::Builder::new()
+        .name("postgres-connect".to_owned())
+        .spawn(move || conectar_postgres_en_hilo(&url))
+        .map_err(|e| format!("no se pudo iniciar hilo de conexión a Postgres: {e}"))?
+        .join()
+        .map_err(|_| "el hilo de conexión a Postgres terminó inesperadamente".to_owned())?
+}
+
+fn conectar_postgres_en_hilo(url: &str) -> Result<postgres::Client, String> {
     let mut config: postgres::Config = limpiar_url_postgres(url)
         .parse()
         .map_err(|e: postgres::Error| format!("DATABASE_URL no válida: {e}"))?;
@@ -855,6 +865,22 @@ fn conectar_postgres_con_reintentos(url: &str) -> Result<postgres::Client, Strin
     Err(format!(
         "Postgres no respondió tras 8 intentos: {ultimo_error}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::conectar_postgres;
+
+    #[tokio::test]
+    async fn conectar_postgres_desde_runtime_tokio_no_panic() {
+        let resultado = conectar_postgres("postgres://postgres:postgres@127.0.0.1:1/chatfriend");
+
+        let error = match resultado {
+            Ok(_) => panic!("la conexión de prueba no debería estar disponible"),
+            Err(error) => error,
+        };
+        assert!(error.starts_with("no se pudo conectar a Postgres:"));
+    }
 }
 
 // ---------------------------------------------------------------------------
